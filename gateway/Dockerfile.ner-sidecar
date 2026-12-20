@@ -6,9 +6,8 @@
 
 FROM golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS builder
 
-RUN printf 'nonroot:x:65532:65532:nonroot:/:/sbin/nologin
-' > /etc/passwd.nonroot     && printf 'nonroot:x:65532:
-' > /etc/group.nonroot
+RUN printf 'nonroot:x:65532:65532:nonroot:/:/sbin/nologin\n' > /etc/passwd.nonroot \
+    && printf 'nonroot:x:65532:\n' > /etc/group.nonroot
 
 WORKDIR /src
 
@@ -18,7 +17,8 @@ RUN go mod download && go mod verify
 COPY cmd ./cmd
 COPY internal ./internal
 
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64     go build -trimpath -ldflags="-s -w -buildid=" -o /out/ner-sidecar ./cmd/ner-sidecar
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+    go build -trimpath -ldflags="-s -w -buildid=" -o /out/ner-sidecar ./cmd/ner-sidecar
 
 # Zero-shell, zero-package-manager, non-root static runtime image (scratch).
 FROM scratch
