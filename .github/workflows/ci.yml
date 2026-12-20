@@ -108,6 +108,24 @@ jobs:
           test -s sbom-ner-sidecar.cdx.json
           trivy sbom --vuln-severity-source nvd --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL --ignore-unfixed=false --ignorefile /dev/null --exit-code 1 sbom-ner-sidecar.cdx.json
 
+      - name: Smoke test ner-sidecar FROM scratch runtime (ONNX Runtime linkage, UID 65532)
+        if: always()
+        run: |
+          docker image inspect compliance-ner-sidecar:ci --format 'image_id={{.Id}} user={{.Config.User}} entrypoint={{json .Config.Entrypoint}}'
+          docker create --name ner-sidecar-fs compliance-ner-sidecar:ci
+          echo '--- ner-sidecar image filesystem ---'
+          docker export ner-sidecar-fs | tar -tv
+          docker rm ner-sidecar-fs
+          echo '--- runtime linkage ---'
+          ldd_out="$(docker run --rm --network none --user 65532:65532 --entrypoint /lib64/ld-linux-x86-64.so.2 compliance-ner-sidecar:ci --list /ner-sidecar)"
+          echo "$ldd_out"
+          if echo "$ldd_out" | grep -q 'not found'; then echo 'ERROR: unresolved shared library in ner-sidecar image' >&2; exit 1; fi
+          out="$(docker run --rm --network none --user 65532:65532 --read-only compliance-ner-sidecar:ci --version)"
+          echo "$out"
+          echo "$out" | grep -q 'onnxruntime=1\.32\.0'
+          echo "$out" | grep -q 'uid=65532 gid=65532'
+          echo 'PASS: libonnxruntime.so loaded and executed inside FROM scratch as UID 65532'
+
       - name: Upload CycloneDX SBOM artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

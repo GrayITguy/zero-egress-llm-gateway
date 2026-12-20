@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"compliance-gateway/gateway/internal/config"
+	"compliance-gateway/gateway/internal/ner"
 	"compliance-gateway/gateway/internal/nersidecar"
 )
 
@@ -22,7 +24,22 @@ func main() {
 	modelSHA256 := flag.String("model-sha256", strings.TrimSpace(os.Getenv("NER_MODEL_SHA256")), "expected hex SHA-256 of model weights file")
 	maxReqBytes := flag.Int64("max-request-bytes", envInt64OrDefault("NER_MAX_REQUEST_BYTES", config.DefaultNERMaxRequestBytes), "max request body bytes")
 	maxRespBytes := flag.Int64("max-response-bytes", envInt64OrDefault("NER_MAX_RESPONSE_BYTES", config.DefaultNERMaxResponseBytes), "max response body bytes")
+	showVersion := flag.Bool("version", false, "print build/runtime version info (including linked ONNX Runtime version) and exit; does not open the UDS socket")
 	flag.Parse()
+
+	if *showVersion {
+		if !ner.RuntimeLinked {
+			fmt.Println("ner-sidecar engine=baseline-pure-go-v0.1 onnxruntime=not-linked")
+			return
+		}
+		v, err := ner.RuntimeVersion()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ner-sidecar onnxruntime probe failed: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("ner-sidecar onnxruntime=%s uid=%d gid=%d\n", v, os.Getuid(), os.Getgid())
+		return
+	}
 
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{
 		Level: slog.LevelInfo,

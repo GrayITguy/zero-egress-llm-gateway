@@ -1,14 +1,30 @@
 # syntax=docker/dockerfile:1.7
-# Isolated Tier 2 NER sidecar container (PR #5: UDS protocol & fail-closed scaffold;
-# deterministic pure-Go baseline engine, NOT ONNX inference; ONNX INT8 runtime lands in PR #6).
+# Isolated Tier 2 NER sidecar container.
+# PR #6 PHASE 1 (container/linkage spike): the sidecar is built with -tags onnx +
+# CGO_ENABLED=1 against the official pinned Microsoft ONNX Runtime C API
+# (onnxruntime-linux-x64 v1.32.0, tarball SHA-256 verified below). "--version"
+# calls OrtGetApiBase()->GetVersionString() to prove libonnxruntime.so loads and
+# executes inside FROM scratch as UID 65532. GLiNER INT8 inference lands in Phase 2;
+# until then the serving engine remains the deterministic pure-Go baseline.
 # Builder is pinned by immutable @sha256 digest and verified against the Zero Listed
-# NIST NVD CVE Gate. Runtime stage is FROM scratch (0 OS packages, 0 OS-layer CVEs,
-# non-root UID 65532, CGO_ENABLED=0 static binary).
+# NIST NVD CVE Gate. Runtime stage is FROM scratch (no OS package DB, no shell,
+# non-root UID 65532).
 
 FROM golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS builder
 
+ARG ONNXRUNTIME_VERSION=1.32.0
+ARG ONNXRUNTIME_SHA256=bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503
+
 RUN printf 'nonroot:x:65532:65532:nonroot:/:/sbin/nologin\n' > /etc/passwd.nonroot \
     && printf 'nonroot:x:65532:\n' > /etc/group.nonroot
+
+# Fetch + verify the pinned official ONNX Runtime release tarball (builder stage only).
+ADD https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-linux-x64-1.32.0.tgz /tmp/onnxruntime.tgz
+RUN echo "${ONNXRUNTIME_SHA256}  /tmp/onnxruntime.tgz" | sha256sum -c - \
+    && mkdir -p /opt/onnxruntime \
+    && tar -xzf /tmp/onnxruntime.tgz -C /opt/onnxruntime --strip-components=1 \
+    && rm /tmp/onnxruntime.tgz \
+    && test "$(cat /opt/onnxruntime/VERSION_NUMBER)" = "${ONNXRUNTIME_VERSION}"
 
 WORKDIR /src
 
@@ -18,15 +34,31 @@ RUN go mod download && go mod verify
 COPY cmd ./cmd
 COPY internal ./internal
 
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-    go build -trimpath -ldflags="-s -w -buildid=" -o /out/ner-sidecar ./cmd/ner-sidecar
+RUN CGO_ENABLED=1 GOOS=linux GOARCH=amd64 \
+    go build -tags onnx -trimpath -ldflags="-s -w -buildid=" -o /out/ner-sidecar ./cmd/ner-sidecar \
+    && ldd /out/ner-sidecar
 
-# Zero-shell, zero-package-manager, non-root static runtime image (scratch).
+# Assemble the minimal runtime root: binary + libonnxruntime + its dynamic linker and
+# C/C++ runtime libraries, resolved from the pinned builder (no package DB copied).
+RUN set -eux; \
+    mkdir -p /rootfs/lib/x86_64-linux-gnu /rootfs/lib64 /rootfs/etc; \
+    cp /out/ner-sidecar /rootfs/ner-sidecar; \
+    cp -L /opt/onnxruntime/lib/libonnxruntime.so.1.32.0 /rootfs/lib/x86_64-linux-gnu/libonnxruntime.so.1.32.0; \
+    ln -s libonnxruntime.so.1.32.0 /rootfs/lib/x86_64-linux-gnu/libonnxruntime.so.1; \
+    LD_LIBRARY_PATH=/opt/onnxruntime/lib ldd /out/ner-sidecar > /tmp/ldd.txt; \
+    cat /tmp/ldd.txt; \
+    ! grep -q 'not found' /tmp/ldd.txt; \
+    awk '/=> \// {print $3} /^\t\// {print $1}' /tmp/ldd.txt | sort -u | while read -r lib; do \
+        cp -L "$lib" "/rootfs/lib/x86_64-linux-gnu/$(basename "$lib")"; \
+    done; \
+    cp -L /lib64/ld-linux-x86-64.so.2 /rootfs/lib64/ld-linux-x86-64.so.2; \
+    cp /etc/passwd.nonroot /rootfs/etc/passwd; cp /etc/group.nonroot /rootfs/etc/group; \
+    ls -la /rootfs /rootfs/lib/x86_64-linux-gnu /rootfs/lib64
+
+# Zero-shell, zero-package-manager, non-root runtime image (scratch).
 FROM scratch
 
-COPY --from=builder /etc/passwd.nonroot /etc/passwd
-COPY --from=builder /etc/group.nonroot /etc/group
-COPY --from=builder /out/ner-sidecar /ner-sidecar
+COPY --from=builder /rootfs/ /
 
 USER 65532:65532
 
