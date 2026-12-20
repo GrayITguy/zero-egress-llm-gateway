@@ -44,6 +44,7 @@ type EntityRule struct {
 type Profile struct {
 	Description           string                `yaml:"description"`
 	Regulated             bool                  `yaml:"regulated"`
+	NERRequired           bool                  `yaml:"ner_required"`
 	ShadowMode            bool                  `yaml:"shadow_mode"`
 	RequireExplicitAckEnv string                `yaml:"require_explicit_ack_env"`
 	StartupWarning        string                `yaml:"startup_warning"`
@@ -76,6 +77,7 @@ type ActivePolicy struct {
 	ProfileID   string
 	VersionHash string
 	ShadowMode  bool
+	NERRequired bool
 	Warning     string
 	VaultMaxTTL int
 	Rules       map[string]Action
@@ -166,6 +168,7 @@ func Parse(raw []byte, profileID string) (*ActivePolicy, error) {
 		ProfileID:   selected,
 		VersionHash: "sha256:" + hex.EncodeToString(sum[:]),
 		ShadowMode:  prof.ShadowMode,
+		NERRequired: prof.NERRequired,
 		Warning:     prof.StartupWarning,
 		VaultMaxTTL: maxTTL,
 		Rules:       rules,

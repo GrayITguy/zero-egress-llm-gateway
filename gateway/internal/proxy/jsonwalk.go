@@ -3,6 +3,8 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -128,12 +130,98 @@ func safeModelForAudit(m string) string {
 	return audit.SanitizeModel(m)
 }
 
+// staticSystemMatcher matches operator-verified static system prompt prefixes/hashes
+// so Tier 2 NER can be skipped ONLY on verified system-role prompts (CSA Condition #6).
+// Untrusted user, assistant, and tool/function content is NEVER skipped.
+type staticSystemMatcher struct {
+	prefixes []string
+	sha256s  map[string]bool
+}
+
+func newStaticSystemMatcher(prefixes, sha256s []string) *staticSystemMatcher {
+	m := &staticSystemMatcher{
+		sha256s: make(map[string]bool, len(sha256s)),
+	}
+	for _, p := range prefixes {
+		if p != "" {
+			m.prefixes = append(m.prefixes, p)
+		}
+	}
+	// Longest prefix first for deterministic greedy matching.
+	sort.Slice(m.prefixes, func(i, j int) bool {
+		return len(m.prefixes[i]) > len(m.prefixes[j])
+	})
+	for _, h := range sha256s {
+		clean := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(h)), "sha256:")
+		if len(clean) == 64 {
+			m.sha256s[clean] = true
+		}
+	}
+	return m
+}
+
+// splitForNER separates an operator-verified static system prefix from any dynamic remainder.
+// When isSystemRole is false, it ALWAYS returns the full text unchanged (never skips).
+func (m *staticSystemMatcher) splitForNER(text string, isSystemRole bool) (prefix, remainder string, skipAll bool) {
+	if m == nil || !isSystemRole || text == "" {
+		return "", text, false
+	}
+	if len(m.sha256s) > 0 {
+		sum := sha256.Sum256([]byte(text))
+		if m.sha256s[hex.EncodeToString(sum[:])] {
+			return text, "", true
+		}
+	}
+	for _, p := range m.prefixes {
+		if strings.HasPrefix(text, p) {
+			rem := text[len(p):]
+			if rem == "" {
+				return p, "", true
+			}
+			return p, rem, false
+		}
+	}
+	return "", text, false
+}
+
+// nerPatchTarget records a location in the redacted JSON tree to patch after the single
+// batched Tier 2 NER RPC completes.
+type nerPatchTarget struct {
+	prefix string
+	apply  func(newText string) error
+}
+
+type nerCollector struct {
+	matcher *staticSystemMatcher
+	tasks   []redact.NERSegmentTask
+	targets []nerPatchTarget
+}
+
+func (c *nerCollector) add(postTier1 string, isSystemRole, reversibleAllowed bool, apply func(string) error) {
+	if postTier1 == "" {
+		return
+	}
+	prefix, remainder, skipAll := c.matcher.splitForNER(postTier1, isSystemRole)
+	if skipAll || remainder == "" {
+		return
+	}
+	c.tasks = append(c.tasks, redact.NERSegmentTask{
+		Text:              remainder,
+		ForceIrreversible: !reversibleAllowed,
+	})
+	c.targets = append(c.targets, nerPatchTarget{
+		prefix: prefix,
+		apply:  apply,
+	})
+}
+
 // redactJSONRequest validates top-level request structure and recursively redacts
-// ALL JSON string values anywhere in the payload (including tools[].function.description,
-// metadata, user, non-text content parts, thinking/redacted_thinking, and unknown keys).
+// ALL JSON string values anywhere in the payload in two phases:
+//   Phase 1: Tier 1 deterministic + tenant exact-literal redaction across all strings/keys.
+//   Phase 2: ONE batched Tier 2 NER RPC strictly on the post-Tier-1 prose segments
+//            (skipping only operator-verified static system-role prefixes).
 // Non-message fields (metadata, user, id, tool_call_id, etc.) are strictly redacted
-// irreversibly (never entering the reversible vault) to enforce CSA Condition #4
-// (cross-field blind-synthesis isolation).
+// irreversibly (never entering the reversible vault) to enforce CSA Condition #4.
 func redactJSONRequest(
 	ctx context.Context,
 	provider Provider,
@@ -141,6 +229,7 @@ func redactJSONRequest(
 	rawBody []byte,
 	pipeline *redact.Pipeline,
 	store vault.Store,
+	sysMatcher *staticSystemMatcher,
 ) ([]byte, redactStats, error) {
 	stats := redactStats{
 		Counts: make(map[redact.CountKey]int),
@@ -182,9 +271,28 @@ func redactJSONRequest(
 		stats.Model = safeModelForAudit(modelVal)
 	}
 
-	redactedRoot, err := walkRedactValue(ctx, "", top, tenantID, pipeline, store, &stats, true, false)
+	var collector *nerCollector
+	if pipeline != nil && (pipeline.HasNER() || pipeline.NERRequired()) {
+		collector = &nerCollector{matcher: sysMatcher}
+	}
+
+	redactedRoot, err := walkRedactValue(ctx, "", top, tenantID, pipeline, store, &stats, true, false, false, collector)
 	if err != nil {
 		return nil, stats, err
+	}
+
+	// Phase 2: Single batched Tier 2 NER RPC on post-Tier-1 prose segments.
+	if collector != nil && len(collector.tasks) > 0 {
+		nerResults, nerErr := pipeline.ApplyNERBatch(ctx, collector.tasks, store)
+		if nerErr != nil {
+			return nil, stats, nerErr
+		}
+		for i, nr := range nerResults {
+			mergeStats(&stats, nr)
+			if err := collector.targets[i].apply(collector.targets[i].prefix + nr.Text); err != nil {
+				return nil, stats, err
+			}
+		}
 	}
 
 	var out bytes.Buffer
@@ -194,20 +302,6 @@ func redactJSONRequest(
 		return nil, stats, fmt.Errorf("%w: marshal redacted body: %v", redact.ErrFailClosed, err)
 	}
 	return bytes.TrimRight(out.Bytes(), "\n"), stats, nil
-}
-
-func redactString(
-	ctx context.Context,
-	tenantID string,
-	s string,
-	pipeline *redact.Pipeline,
-	store vault.Store,
-	reversibleAllowed bool,
-) (redact.Result, error) {
-	if reversibleAllowed {
-		return pipeline.Redact(ctx, tenantID, s, store)
-	}
-	return pipeline.RedactIrreversible(ctx, tenantID, s)
 }
 
 func walkRedactValue(
@@ -220,6 +314,8 @@ func walkRedactValue(
 	stats *redactStats,
 	isRoot bool,
 	reversibleAllowed bool,
+	inSystemRole bool,
+	collector *nerCollector,
 ) (any, error) {
 	switch v := val.(type) {
 	case string:
@@ -231,7 +327,7 @@ func walkRedactValue(
 		if shouldSkipRedaction(key, v) {
 			return v, nil
 		}
-		res, err := redactString(ctx, tenantID, v, pipeline, store, reversibleAllowed)
+		res, err := pipeline.RedactTier1(ctx, tenantID, v, store, !reversibleAllowed)
 		if err != nil {
 			return nil, err
 		}
@@ -241,7 +337,27 @@ func walkRedactValue(
 	case []any:
 		out := make([]any, len(v))
 		for i, elem := range v {
-			rw, err := walkRedactValue(ctx, "", elem, tenantID, pipeline, store, stats, false, reversibleAllowed)
+			if s, isStr := elem.(string); isStr {
+				if shouldSkipRedaction("", s) {
+					out[i] = s
+					continue
+				}
+				res, err := pipeline.RedactTier1(ctx, tenantID, s, store, !reversibleAllowed)
+				if err != nil {
+					return nil, err
+				}
+				mergeStats(stats, res)
+				out[i] = res.Text
+				if collector != nil {
+					idx := i
+					collector.add(res.Text, inSystemRole, reversibleAllowed, func(updated string) error {
+						out[idx] = updated
+						return nil
+					})
+				}
+				continue
+			}
+			rw, err := walkRedactValue(ctx, "", elem, tenantID, pipeline, store, stats, false, reversibleAllowed, inSystemRole, collector)
 			if err != nil {
 				return nil, err
 			}
@@ -250,6 +366,15 @@ func walkRedactValue(
 		return out, nil
 
 	case map[string]any:
+		// Determine whether this object is a verified system-role message.
+		// If this object explicitly carries a "role" field, ONLY role == "system" qualifies;
+		// user, assistant, tool, function, or any other role strictly forces objSystemRole = false.
+		objSystemRole := inSystemRole
+		if roleVal, hasRole := v["role"]; hasRole {
+			roleStr, isStr := roleVal.(string)
+			objSystemRole = isStr && roleStr == "system"
+		}
+
 		// Sort keys deterministically so §P<seq> assignment order is 100% deterministic
 		// across requests and preserves KV-cache prefix stability.
 		keys := make([]string, 0, len(v))
@@ -262,10 +387,15 @@ func walkRedactValue(
 		for _, k := range keys {
 			elem := v[k]
 			childReversible := reversibleAllowed
+			childSystemRole := objSystemRole
 			if isRoot {
 				childReversible = llmVisibleTopKeys[k] && !nonMessageFieldKeys[k]
+				// Top-level "system" (Anthropic) and "instructions" (OpenAI Responses) are system-role;
+				// all other top-level keys start with childSystemRole = false.
+				childSystemRole = k == "system" || k == "instructions"
 			} else if nonMessageFieldKeys[k] {
 				childReversible = false
+				childSystemRole = false
 			}
 
 			// Redact object keys as well as values: PII used as a key (e.g.
@@ -274,7 +404,7 @@ func walkRedactValue(
 			// Keys in non-message subtrees are redacted irreversibly (never vaulted).
 			rk := k
 			if k != "" && !safeSchemaKeys[k] {
-				res, err := redactString(ctx, tenantID, k, pipeline, store, childReversible)
+				res, err := pipeline.RedactTier1(ctx, tenantID, k, store, !childReversible)
 				if err != nil {
 					return nil, err
 				}
@@ -284,7 +414,33 @@ func walkRedactValue(
 			if _, dup := out[rk]; dup {
 				return nil, fmt.Errorf("%w: object key collision after redaction", redact.ErrFailClosed)
 			}
-			rw, err := walkRedactValue(ctx, k, elem, tenantID, pipeline, store, stats, false, childReversible)
+
+			if s, isStr := elem.(string); isStr {
+				if k == "model" && safeModelForAudit(s) == s {
+					out[rk] = s
+					continue
+				}
+				if shouldSkipRedaction(k, s) {
+					out[rk] = s
+					continue
+				}
+				res, err := pipeline.RedactTier1(ctx, tenantID, s, store, !childReversible)
+				if err != nil {
+					return nil, err
+				}
+				mergeStats(stats, res)
+				out[rk] = res.Text
+				if collector != nil {
+					mapKey := rk
+					collector.add(res.Text, childSystemRole, childReversible, func(updated string) error {
+						out[mapKey] = updated
+						return nil
+					})
+				}
+				continue
+			}
+
+			rw, err := walkRedactValue(ctx, k, elem, tenantID, pipeline, store, stats, false, childReversible, childSystemRole, collector)
 			if err != nil {
 				return nil, err
 			}

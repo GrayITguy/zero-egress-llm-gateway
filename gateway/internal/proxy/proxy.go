@@ -99,8 +99,9 @@ type Gateway struct {
 	sessions *vault.SessionManager
 	metrics  *metrics.Registry
 	logger   *slog.Logger
-	audit    *audit.Logger
-	client   *http.Client
+	audit      *audit.Logger
+	client     *http.Client
+	sysMatcher *staticSystemMatcher
 }
 
 func New(
@@ -175,14 +176,18 @@ func NewWithAudit(
 		},
 	}
 
+	if cfg.NER.Required != nil && pipeline != nil {
+		pipeline.SetNERRequired(*cfg.NER.Required)
+	}
 	return &Gateway{
-		cfg:      cfg,
-		pipeline: pipeline,
-		sessions: sessions,
-		metrics:  reg,
-		logger:   logger,
-		audit:    auditLogger,
-		client:   client,
+		cfg:        cfg,
+		pipeline:   pipeline,
+		sessions:   sessions,
+		metrics:    reg,
+		logger:     logger,
+		audit:      auditLogger,
+		client:     client,
+		sysMatcher: newStaticSystemMatcher(cfg.NER.StaticSystemPrefixes, cfg.NER.StaticSystemSHA256s),
 	}
 }
 
@@ -504,7 +509,7 @@ func (g *Gateway) handleProxy(provider Provider, upstreamBase, path string) http
 		defer store.Close()
 
 		redactStart := time.Now()
-		redactedBody, stats, err := redactJSONRequest(r.Context(), provider, tenantID, rawBody, g.pipeline, store)
+		redactedBody, stats, err := redactJSONRequest(r.Context(), provider, tenantID, rawBody, g.pipeline, store, g.sysMatcher)
 		redactMs := msSince(redactStart)
 		if err != nil {
 			var blockedErr *redact.BlockedError

@@ -64,7 +64,7 @@ func TestOpenAIChatNonStreamingPreservesFieldsAndRestores(t *testing.T) {
 	al, _ := audit.NewLogger(&auditBuf, nil, true)
 	cfg := newTestConfig(up.URL, up.URL)
 	reg := metrics.New()
-	gw := NewWithAudit(cfg, redact.NewPipeline(cfg.RedactionTimeout, nil, nil), nil, reg, nil, al)
+	gw := NewWithAudit(cfg, func() *redact.Pipeline { p := redact.NewPipeline(cfg.RedactionTimeout, nil, nil); p.SetNERRequired(false); return p }(), nil, reg, nil, al)
 
 	payload := `{"model":"gpt-4o","messages":[{"role":"user","content":"Email alice@clinic.org and SSN 123-45-6789"}],"tools":[{"type":"function","function":{"name":"lookup","description":"Safe lookup"}}]}`
 	rec := httptest.NewRecorder()
@@ -110,7 +110,7 @@ func TestCSALiveProbeRecursiveJSONRedactionAndFailClosed(t *testing.T) {
 	defer up.Close()
 
 	cfg := newTestConfig(up.URL, up.URL)
-	gw := New(cfg, redact.NewPipeline(cfg.RedactionTimeout, nil, nil), nil, metrics.New(), nil)
+	gw := New(cfg, func() *redact.Pipeline { p := redact.NewPipeline(cfg.RedactionTimeout, nil, nil); p.SetNERRequired(false); return p }(), nil, metrics.New(), nil)
 
 	t.Run("tools_metadata_user_nontext_content", func(t *testing.T) {
 		lastUpstream = ""
@@ -208,7 +208,7 @@ func TestSSRFRedirectAndHTTPSHardening(t *testing.T) {
 	defer redirector.Close()
 
 	cfg := newTestConfig(redirector.URL, redirector.URL)
-	gw := New(cfg, redact.NewPipeline(cfg.RedactionTimeout, nil, nil), nil, metrics.New(), nil)
+	gw := New(cfg, func() *redact.Pipeline { p := redact.NewPipeline(cfg.RedactionTimeout, nil, nil); p.SetNERRequired(false); return p }(), nil, metrics.New(), nil)
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`))
@@ -233,7 +233,7 @@ func TestSSRFRedirectAndHTTPSHardening(t *testing.T) {
 
 	strictCfg := config.Default()
 	strictCfg.OpenAIUpstreamURL = redirector.URL
-	strictGW := New(strictCfg, redact.NewPipeline(strictCfg.RedactionTimeout, nil, nil), nil, metrics.New(), nil)
+	strictGW := New(strictCfg, func() *redact.Pipeline { p := redact.NewPipeline(strictCfg.RedactionTimeout, nil, nil); p.SetNERRequired(false); return p }(), nil, metrics.New(), nil)
 	rec2 := httptest.NewRecorder()
 	req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","messages":[]}`))
 	strictGW.Handler().ServeHTTP(rec2, req2)
@@ -254,7 +254,7 @@ func TestPolicyBlockActionReturns422AndEmitsAudit(t *testing.T) {
 	var auditBuf bytes.Buffer
 	al, _ := audit.NewLogger(&auditBuf, nil, true)
 	cfg := newTestConfig(up.URL, up.URL)
-	gw := NewWithAudit(cfg, redact.NewPipeline(cfg.RedactionTimeout, nil, nil), nil, metrics.New(), nil, al)
+	gw := NewWithAudit(cfg, func() *redact.Pipeline { p := redact.NewPipeline(cfg.RedactionTimeout, nil, nil); p.SetNERRequired(false); return p }(), nil, metrics.New(), nil, al)
 
 	secret := "sk-" + "proj-" + strings.Repeat("Xy98", 6)
 	body := "{\"model\":\"gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":\"use key " + secret + "\"}]}"
@@ -294,7 +294,7 @@ func TestSSEHardeningAndAllProviderEOFFlush(t *testing.T) {
 		cfg := newTestConfig(up.URL, up.URL)
 		cfg.MaxSSELineBytes = 512
 		reg := metrics.New()
-		gw := New(cfg, redact.NewPipeline(cfg.RedactionTimeout, nil, nil), nil, reg, nil)
+		gw := New(cfg, func() *redact.Pipeline { p := redact.NewPipeline(cfg.RedactionTimeout, nil, nil); p.SetNERRequired(false); return p }(), nil, reg, nil)
 
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","stream":true,"messages":[]}`))
@@ -314,7 +314,7 @@ func TestSSEHardeningAndAllProviderEOFFlush(t *testing.T) {
 		defer up.Close()
 
 		cfg := newTestConfig(up.URL, up.URL)
-		gw := New(cfg, redact.NewPipeline(cfg.RedactionTimeout, nil, nil), nil, metrics.New(), nil)
+		gw := New(cfg, func() *redact.Pipeline { p := redact.NewPipeline(cfg.RedactionTimeout, nil, nil); p.SetNERRequired(false); return p }(), nil, metrics.New(), nil)
 
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","stream":true,"messages":[]}`))
@@ -338,7 +338,7 @@ func TestSSEHardeningAndAllProviderEOFFlush(t *testing.T) {
 		defer up.Close()
 
 		cfg := newTestConfig(up.URL, up.URL)
-		gw := New(cfg, redact.NewPipeline(cfg.RedactionTimeout, nil, nil), nil, metrics.New(), nil)
+		gw := New(cfg, func() *redact.Pipeline { p := redact.NewPipeline(cfg.RedactionTimeout, nil, nil); p.SetNERRequired(false); return p }(), nil, metrics.New(), nil)
 
 		for _, path := range []string{"/v1/messages", "/v1/responses"} {
 			rec := httptest.NewRecorder()
@@ -367,7 +367,7 @@ func TestTenantAuthAdminMetricsAndPanicRecovery(t *testing.T) {
 	sessions := vault.NewSessionManager(cfg.PlaceholderFormat, cfg.SessionTTL, 10, 100, nil)
 	defer sessions.Shutdown()
 
-	gw := New(cfg, redact.NewPipeline(cfg.RedactionTimeout, nil, nil), sessions, metrics.New(), nil)
+	gw := New(cfg, func() *redact.Pipeline { p := redact.NewPipeline(cfg.RedactionTimeout, nil, nil); p.SetNERRequired(false); return p }(), sessions, metrics.New(), nil)
 
 	recPub := httptest.NewRecorder()
 	gw.Handler().ServeHTTP(recPub, httptest.NewRequest(http.MethodGet, "/metrics", nil))
@@ -405,7 +405,7 @@ func TestTenantAuthAdminMetricsAndPanicRecovery(t *testing.T) {
 	}
 
 	noKeyCfg := newTestConfig(up.URL, up.URL)
-	noKeyGW := New(noKeyCfg, redact.NewPipeline(noKeyCfg.RedactionTimeout, nil, nil), nil, metrics.New(), nil)
+	noKeyGW := New(noKeyCfg, func() *redact.Pipeline { p := redact.NewPipeline(noKeyCfg.RedactionTimeout, nil, nil); p.SetNERRequired(false); return p }(), nil, metrics.New(), nil)
 	recUntrusted := httptest.NewRecorder()
 	reqUntrusted := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-4o","input":"hi"}`))
 	reqUntrusted.Header.Set(HeaderTenantID, "spoofed-tenant")
@@ -450,7 +450,7 @@ func TestFailClosedReturns503AndZeroUpstreamCalls(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := newTestConfig(up.URL, up.URL)
 			cfg.RedactionTimeout = 10 * time.Millisecond
-			p := redact.NewPipeline(cfg.RedactionTimeout, nil, nil)
+			p := func() *redact.Pipeline { p := redact.NewPipeline(cfg.RedactionTimeout, nil, nil); p.SetNERRequired(false); return p }()
 			p.SetBeforeHook(tc.hook)
 			gw := New(cfg, p, nil, metrics.New(), nil)
 

@@ -1,8 +1,10 @@
 package config
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -18,7 +20,13 @@ const (
 	MaxPerRequestVaultTTL  = 120 * time.Second // Hard cap per CSA vault_max_ttl_seconds: 120
 	MinSessionTTL          = 15 * time.Minute  // CSA session_ttl_min_minutes: 15 (absolute, non-sliding)
 	MaxSessionTTL          = 60 * time.Minute  // CSA session_ttl_max_minutes: 60 (absolute, non-sliding)
-	DefaultMaxSSELineBytes = 1 << 20           // 1 MiB
+	DefaultMaxSSELineBytes       = 1 << 20                // 1 MiB
+	DefaultNERTimeout            = 150 * time.Millisecond // End-to-end connect + write + read deadline
+	MaxNERTimeout                = 2 * time.Second        // Hard upper bound for NER RPC deadline
+	DefaultNERMaxRequestBytes    = 256 << 10              // 256 KiB max UDS request body
+	DefaultNERMaxResponseBytes   = 256 << 10              // 256 KiB max UDS response body
+	DefaultNERMaxSpansPerSegment = 512                    // Max spans accepted per segment
+	DefaultNERMinConfidence      = 0.70                   // Default NER confidence threshold
 )
 
 // PlaceholderFormat identifies the canonical reversible placeholder syntax.
@@ -37,6 +45,44 @@ const (
 	VaultLifecyclePerRequest VaultLifecycle = "per_request"
 	VaultLifecycleSession    VaultLifecycle = "session"
 )
+
+// NERConfig configures the optional/regulated Tier 2 NER Unix-domain-socket sidecar.
+type NERConfig struct {
+	Enabled              bool          `yaml:"enabled"`
+	Required             *bool         `yaml:"required"` // nil = inherit from active policy profile (true for hipaa-strict)
+	SocketPath           string        `yaml:"socket_path"`
+	Timeout              time.Duration `yaml:"timeout"`
+	MaxRequestBytes      int64         `yaml:"max_request_bytes"`
+	MaxResponseBytes     int64         `yaml:"max_response_bytes"`
+	MaxSpansPerSegment   int           `yaml:"max_spans_per_segment"`
+	MinConfidence        float64       `yaml:"min_confidence"`
+	AllowedEntityTypes   []string      `yaml:"allowed_entity_types"`
+	StaticSystemPrefixes []string      `yaml:"static_system_prefixes"`
+	StaticSystemSHA256s  []string      `yaml:"static_system_sha256s"`
+}
+
+// DefaultNERConfig returns production-safe defaults for the Tier 2 NER sidecar client.
+func DefaultNERConfig() NERConfig {
+	return NERConfig{
+		Enabled:            false,
+		Required:           nil, // inherit from policy profile (true for hipaa-strict)
+		SocketPath:         "",
+		Timeout:            DefaultNERTimeout,
+		MaxRequestBytes:    DefaultNERMaxRequestBytes,
+		MaxResponseBytes:   DefaultNERMaxResponseBytes,
+		MaxSpansPerSegment: DefaultNERMaxSpansPerSegment,
+		MinConfidence:      DefaultNERMinConfidence,
+	}
+}
+
+// EffectiveNERRequired returns whether Tier 2 NER failures must fail closed (HTTP 503).
+// When NER.Required is explicitly set, that value wins; otherwise it inherits from the policy profile.
+func (c *Config) EffectiveNERRequired(policyNERRequired bool) bool {
+	if c != nil && c.NER.Required != nil {
+		return *c.NER.Required
+	}
+	return policyNERRequired
+}
 
 // TenantDictionary defines per-tenant exact-literal redaction rules.
 type TenantDictionary struct {
@@ -71,6 +117,7 @@ type Config struct {
 	AuditRequired          bool                        `yaml:"audit_required"`
 	TenantAPIKeys          map[string]string           `yaml:"tenant_api_keys"`
 	TenantDictionaries     map[string]TenantDictionary `yaml:"tenant_dictionaries"`
+	NER                    NERConfig                   `yaml:"ner"`
 	LogLevel               string                      `yaml:"log_level"`
 }
 
@@ -100,6 +147,7 @@ func Default() *Config {
 		AuditRequired:          true,
 		TenantAPIKeys:          map[string]string{},
 		TenantDictionaries:     map[string]TenantDictionary{},
+		NER:                    DefaultNERConfig(),
 		LogLevel:               "info",
 	}
 }
@@ -243,6 +291,58 @@ func applyEnv(cfg *Config) error {
 	if v := strings.TrimSpace(os.Getenv("GATEWAY_LOG_LEVEL")); v != "" {
 		cfg.LogLevel = v
 	}
+	if v := strings.TrimSpace(os.Getenv("GATEWAY_NER_ENABLED")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid GATEWAY_NER_ENABLED: %w", err)
+		}
+		cfg.NER.Enabled = b
+	}
+	if v := strings.TrimSpace(os.Getenv("GATEWAY_NER_REQUIRED")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid GATEWAY_NER_REQUIRED: %w", err)
+		}
+		cfg.NER.Required = &b
+	}
+	if v := strings.TrimSpace(os.Getenv("GATEWAY_NER_SOCKET_PATH")); v != "" {
+		cfg.NER.SocketPath = v
+	}
+	if v := strings.TrimSpace(os.Getenv("GATEWAY_NER_TIMEOUT")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("invalid GATEWAY_NER_TIMEOUT: %w", err)
+		}
+		cfg.NER.Timeout = d
+	}
+	if v := strings.TrimSpace(os.Getenv("GATEWAY_NER_MAX_REQUEST_BYTES")); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return fmt.Errorf("invalid GATEWAY_NER_MAX_REQUEST_BYTES: %w", err)
+		}
+		cfg.NER.MaxRequestBytes = n
+	}
+	if v := strings.TrimSpace(os.Getenv("GATEWAY_NER_MAX_RESPONSE_BYTES")); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return fmt.Errorf("invalid GATEWAY_NER_MAX_RESPONSE_BYTES: %w", err)
+		}
+		cfg.NER.MaxResponseBytes = n
+	}
+	if v := strings.TrimSpace(os.Getenv("GATEWAY_NER_MAX_SPANS_PER_SEGMENT")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("invalid GATEWAY_NER_MAX_SPANS_PER_SEGMENT: %w", err)
+		}
+		cfg.NER.MaxSpansPerSegment = n
+	}
+	if v := strings.TrimSpace(os.Getenv("GATEWAY_NER_MIN_CONFIDENCE")); v != "" {
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil {
+			return fmt.Errorf("invalid GATEWAY_NER_MIN_CONFIDENCE: %w", err)
+		}
+		cfg.NER.MinConfidence = f
+	}
 	return nil
 }
 
@@ -321,6 +421,49 @@ func (c *Config) Validate() error {
 	}
 	if err := c.ValidateUpstreamURL("anthropic_upstream_url", c.AnthropicUpstreamURL); err != nil {
 		return err
+	}
+	if err := c.validateNER(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (c *Config) validateNER() error {
+	if c.NER.Timeout == 0 {
+		c.NER.Timeout = DefaultNERTimeout
+	}
+	if c.NER.Timeout < 0 || c.NER.Timeout > MaxNERTimeout {
+		return fmt.Errorf("ner.timeout must be between 1ms and %s (got %s)", MaxNERTimeout, c.NER.Timeout)
+	}
+	if c.NER.MaxRequestBytes == 0 {
+		c.NER.MaxRequestBytes = DefaultNERMaxRequestBytes
+	}
+	if c.NER.MaxRequestBytes < 0 {
+		return errors.New("ner.max_request_bytes must be positive")
+	}
+	if c.NER.MaxResponseBytes == 0 {
+		c.NER.MaxResponseBytes = DefaultNERMaxResponseBytes
+	}
+	if c.NER.MaxResponseBytes < 0 {
+		return errors.New("ner.max_response_bytes must be positive")
+	}
+	if c.NER.MaxSpansPerSegment == 0 {
+		c.NER.MaxSpansPerSegment = DefaultNERMaxSpansPerSegment
+	}
+	if c.NER.MaxSpansPerSegment < 0 {
+		return errors.New("ner.max_spans_per_segment must be positive")
+	}
+	if math.IsNaN(c.NER.MinConfidence) || math.IsInf(c.NER.MinConfidence, 0) || c.NER.MinConfidence < 0 || c.NER.MinConfidence > 1 {
+		return fmt.Errorf("ner.min_confidence must be in [0, 1] (got %v)", c.NER.MinConfidence)
+	}
+	for _, h := range c.NER.StaticSystemSHA256s {
+		clean := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(h)), "sha256:")
+		if len(clean) != 64 {
+			return fmt.Errorf("invalid ner.static_system_sha256s entry %q: expected 64 hex chars", h)
+		}
+		if _, err := hex.DecodeString(clean); err != nil {
+			return fmt.Errorf("invalid ner.static_system_sha256s entry %q: %w", h, err)
+		}
 	}
 	return nil
 }

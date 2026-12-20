@@ -12,7 +12,7 @@ import (
 )
 
 func TestShortSignatureJWTDetectedAndBlocked(t *testing.T) {
-	p := NewPipeline(250*time.Millisecond, nil, nil)
+	p := func() *Pipeline { p := NewPipeline(250*time.Millisecond, nil, nil); p.SetNERRequired(false); return p }()
 	for _, jwt := range []string{
 		"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.abc",
 		"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
@@ -69,7 +69,7 @@ func TestAllFiveSpoofSyntaxesAntiSpoofingRoundTrip(t *testing.T) {
 }
 
 func TestIrreversibleAndBlockNeverEnterVault(t *testing.T) {
-	p := NewPipeline(250*time.Millisecond, nil, nil)
+	p := func() *Pipeline { p := NewPipeline(250*time.Millisecond, nil, nil); p.SetNERRequired(false); return p }()
 
 	// SSN is REDACT_IRREVERSIBLE in hipaa-strict -> must NEVER enter reversible vault.
 	v, _ := vault.NewEphemeral(config.FormatSectionSeq, 10)

@@ -54,3 +54,20 @@ tenant_dictionaries:
   #   literals:
   #     - "Project Nighthawk"
   #     - "Internal-Matter-88412"
+
+# Tier 2 NER sidecar over Unix Domain Socket (isolated container, network_mode: none).
+# hipaa-strict defaults to ner_required: true (fails closed HTTP 503 if sidecar unavailable);
+# enterprise-general defaults to ner_required: false (<5ms deterministic-only mode).
+ner:
+  enabled: false
+  # required: true # omit to inherit from policy_profile (true for hipaa-strict)
+  socket_path: "/var/run/cag/ner.sock"
+  timeout: 150ms              # End-to-end connect + write + read deadline (max 2s)
+  max_request_bytes: 262144   # 256 KiB
+  max_response_bytes: 262144  # 256 KiB
+  max_spans_per_segment: 512
+  min_confidence: 0.70
+  # Operator-verified static system prompt prefixes/hashes (KV-cache safe).
+  # NEVER skips user, assistant, or tool/function messages even if they match these bytes.
+  static_system_prefixes: []
+  static_system_sha256s: []

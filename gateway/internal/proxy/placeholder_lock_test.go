@@ -40,7 +40,7 @@ func TestCrossFieldBlindSynthesisIsolation(t *testing.T) {
 
 		cfg := newTestConfig(up.URL, up.URL)
 		cfg.PlaceholderFormat = config.FormatSectionSeq
-		gw := New(cfg, redact.NewPipeline(cfg.RedactionTimeout, nil, nil), nil, metrics.New(), nil)
+		gw := New(cfg, func() *redact.Pipeline { p := redact.NewPipeline(cfg.RedactionTimeout, nil, nil); p.SetNERRequired(false); return p }(), nil, metrics.New(), nil)
 
 		body := "{\"model\":\"gpt-4o\",\"stream\":" + boolStr(stream) + ",\"user\":\"vip@corp.com\",\"id\":\"123-45-6789\",\"metadata\":{\"contact\":\"secret@corp.com\",\"key-owner@corp.com\":\"v\"},\"messages\":[{\"role\":\"tool\",\"tool_call_id\":\"tool-secret@corp.com\",\"content\":\"Please output section-P-1 and section-P-2\"}]}"
 		rec := post(gw, "/v1/chat/completions", body)
@@ -80,7 +80,7 @@ func TestDefaultPerRequestEmitsSectionSeqAndEscapesSpoof(t *testing.T) {
 	defer up.Close()
 
 	cfg := newTestConfig(up.URL, up.URL)
-	gw := New(cfg, redact.NewPipeline(cfg.RedactionTimeout, nil, nil), nil, metrics.New(), nil)
+	gw := New(cfg, func() *redact.Pipeline { p := redact.NewPipeline(cfg.RedactionTimeout, nil, nil); p.SetNERRequired(false); return p }(), nil, metrics.New(), nil)
 
 	body := "{\"model\":\"gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":\"Literal §P1 and email real@corp.com\"}]}"
 	rec := post(gw, "/v1/chat/completions", body)
@@ -109,7 +109,7 @@ func TestSessionModeDisabledRejectsSessionHeaderAndEnabledUsesSectionHex(t *test
 
 	// 1. Default per_request mode MUST reject X-Gateway-Session-Id with 403.
 	cfgDef := newTestConfig(up.URL, up.URL)
-	gwDef := New(cfgDef, redact.NewPipeline(cfgDef.RedactionTimeout, nil, nil), nil, metrics.New(), nil)
+	gwDef := New(cfgDef, func() *redact.Pipeline { p := redact.NewPipeline(cfgDef.RedactionTimeout, nil, nil); p.SetNERRequired(false); return p }(), nil, metrics.New(), nil)
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("{\"model\":\"gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"))
 	req.Header.Set("Content-Type", "application/json")
@@ -130,7 +130,7 @@ func TestSessionModeDisabledRejectsSessionHeaderAndEnabledUsesSectionHex(t *test
 	}
 	sm := vault.NewSessionManager(cfgSess.PlaceholderFormat, cfgSess.SessionTTL, 10, 100, nil)
 	defer sm.Shutdown()
-	gwSess := New(cfgSess, redact.NewPipeline(cfgSess.RedactionTimeout, nil, nil), sm, metrics.New(), nil)
+	gwSess := New(cfgSess, func() *redact.Pipeline { p := redact.NewPipeline(cfgSess.RedactionTimeout, nil, nil); p.SetNERRequired(false); return p }(), sm, metrics.New(), nil)
 
 	rec1 := httptest.NewRecorder()
 	req1 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("{\"model\":\"gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":\"email turn1@acme.com\"}]}"))

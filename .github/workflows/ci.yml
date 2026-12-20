@@ -53,6 +53,7 @@ jobs:
           mkdir -p bin
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -buildid=" -o bin/gateway ./cmd/gateway
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -buildid=" -o bin/gateway-audit-verify ./cmd/gateway-audit-verify
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -buildid=" -o bin/ner-sidecar ./cmd/ner-sidecar
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags onnx -trimpath -ldflags="-s -w -buildid=" ./...
 
       - name: Install govulncheck
@@ -63,6 +64,7 @@ jobs:
           govulncheck -test ./...
           govulncheck -mode=binary -scan=module ./bin/gateway
           govulncheck -mode=binary -scan=module ./bin/gateway-audit-verify
+          govulncheck -mode=binary -scan=module ./bin/ner-sidecar
 
       - name: Install Trivy
         run: |
@@ -80,30 +82,39 @@ jobs:
         run: |
           trivy fs             --scanners vuln             --vuln-severity-source nvd             --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL             --ignore-unfixed=false             --ignorefile /dev/null             --exit-code 1             .
 
-      - name: Build Docker image
-        run: docker build -t compliance-gateway:ci .
+      - name: Build Docker images (gateway + ner-sidecar)
+        run: |
+          docker build -t compliance-gateway:ci .
+          docker build -f Dockerfile.ner-sidecar -t compliance-ner-sidecar:ci .
 
       - name: Cosign digest & signing readiness check
         run: |
           chmod +x ./scripts/cosign-sign-verify.sh
           ./scripts/cosign-sign-verify.sh --verify-digest-only compliance-gateway:ci
+          ./scripts/cosign-sign-verify.sh --verify-digest-only compliance-ner-sidecar:ci
 
       - name: Run Trivy container image scan (NVD all severities, no ignores)
         run: |
           trivy image             --scanners vuln             --vuln-severity-source nvd             --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL             --ignore-unfixed=false             --ignorefile /dev/null             --exit-code 1             compliance-gateway:ci
+          trivy image             --scanners vuln             --vuln-severity-source nvd             --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL             --ignore-unfixed=false             --ignorefile /dev/null             --exit-code 1             compliance-ner-sidecar:ci
 
       - name: Generate CycloneDX SBOM with Syft & scan SBOM with Trivy
         run: |
           curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sudo sh -s -- -b /usr/local/bin
           syft compliance-gateway:ci -o cyclonedx-json=sbom.cdx.json
           test -s sbom.cdx.json
-          trivy sbom             --vuln-severity-source nvd             --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL             --ignore-unfixed=false             --ignorefile /dev/null             --exit-code 1             sbom.cdx.json
+          trivy sbom --vuln-severity-source nvd --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL --ignore-unfixed=false --ignorefile /dev/null --exit-code 1 sbom.cdx.json
+          syft compliance-ner-sidecar:ci -o cyclonedx-json=sbom-ner-sidecar.cdx.json
+          test -s sbom-ner-sidecar.cdx.json
+          trivy sbom --vuln-severity-source nvd --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL --ignore-unfixed=false --ignorefile /dev/null --exit-code 1 sbom-ner-sidecar.cdx.json
 
       - name: Upload CycloneDX SBOM artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: gateway-sbom-cyclonedx
-          path: gateway/sbom.cdx.json
+          path: |
+            gateway/sbom.cdx.json
+            gateway/sbom-ner-sidecar.cdx.json
 
       - name: Run gitleaks secret scan
         uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2

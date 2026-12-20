@@ -217,6 +217,7 @@ profiles:
   hipaa-strict:
     description: "Default regulated profile (PHI). High-recall thresholds, reversible placeholders for identifiers the model output may need to reference, irreversible removal of government/financial identifiers, hard block on credential material."
     regulated: true
+    ner_required: true
     recall_targets:
       tier1: ">= 0.995"
       tier2: ">= 0.970"
@@ -265,6 +266,7 @@ profiles:
   enterprise-general:
     description: "General enterprise profile: PII and secrets focus, no PHI assumption. Slightly less aggressive NER on clinical dates and facilities (audit only) and permits ICD-10/CPT. Secrets still blocked."
     regulated: false
+    ner_required: false
     recall_targets:
       tier1: ">= 0.995"
       tier2: ">= 0.950"
@@ -320,6 +322,7 @@ profiles:
       The gateway refuses to start this profile unless SHADOW_ACK_UNPROTECTED=true is set, and emits
       a startup warning. Switch to hipaa-strict before sending real PHI.
     regulated: false
+    ner_required: false
     shadow_mode: true
     require_explicit_ack_env: "SHADOW_ACK_UNPROTECTED"
     startup_warning: "shadow-onboarding forwards detected PII/PHI upstream unchanged; tuning only."
