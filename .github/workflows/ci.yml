@@ -93,6 +93,11 @@ jobs:
           ./scripts/cosign-sign-verify.sh --verify-digest-only compliance-gateway:ci
           ./scripts/cosign-sign-verify.sh --verify-digest-only compliance-ner-sidecar:ci
 
+      - name: Cosign digest & signing readiness check
+        run: |
+          chmod +x ./scripts/cosign-sign-verify.sh
+          ./scripts/cosign-sign-verify.sh --verify-digest-only compliance-gateway:ci
+
       - name: Run Trivy container image scan (NVD all severities, no ignores)
         run: |
           trivy image             --scanners vuln             --vuln-severity-source nvd             --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL             --ignore-unfixed=false             --ignorefile /dev/null             --exit-code 1             compliance-gateway:ci
