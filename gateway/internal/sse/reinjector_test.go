@@ -198,6 +198,8 @@ func FuzzSSEReInjector(f *testing.F) {
 	f.Add("{\"a\":\"§P1\",\"b\":\"§~P1\",\"c\":\"§P12\"}", uint8(0), uint8(1), true)
 	f.Add("{\"a\":\"§a7f3c910\",\"b\":\"§~a7f3c910\"}", uint8(1), uint8(2), true)
 	f.Add("§§§P1 §§§a7f3c910 § 164.514", uint8(0), uint8(3), false)
+	f.Add("§"+strings.Repeat("~", 59)+"0000", uint8(0), uint8(1), false)
+	f.Add("§"+strings.Repeat("~", 59)+"P1", uint8(0), uint8(1), false)
 
 	lookup := func(tok string) ([]byte, bool) {
 		switch tok {
@@ -242,4 +244,79 @@ func FuzzSSEReInjector(f *testing.F) {
 				fmtType, jsonEscape, input, want, got1)
 		}
 	})
+}
+
+func TestLongTildeRunHoldbackEdgeCases(t *testing.T) {
+	// CSA low-severity edge case: 59 tildes + § + 0000 = 65 bytes > maxHoldbackBytes (64).
+	// Also test 59 tildes + P1, 200 tildes + a1b2c3d4, and 100 tildes on < and [[ syntaxes,
+	// plus non-spoof long tilde runs (must emit verbatim with zero dropped bytes).
+	cases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "section_59_tildes_0000",
+			input: "§" + strings.Repeat("~", 59) + "0000",
+			want:  "§" + strings.Repeat("~", 58) + "0000",
+		},
+		{
+			name:  "section_59_tildes_P1",
+			input: "§" + strings.Repeat("~", 59) + "P1",
+			want:  "§" + strings.Repeat("~", 58) + "P1",
+		},
+		{
+			name:  "section_200_tildes_hex",
+			input: "prefix §" + strings.Repeat("~", 200) + "a1b2c3d4 suffix",
+			want:  "prefix §" + strings.Repeat("~", 199) + "a1b2c3d4 suffix",
+		},
+		{
+			name:  "angle_100_tildes_Pcolon",
+			input: "<" + strings.Repeat("~", 100) + "P:deadbeef>",
+			want:  "<" + strings.Repeat("~", 99) + "P:deadbeef>",
+		},
+		{
+			name:  "bracket_100_tildes_PII",
+			input: "[[" + strings.Repeat("~", 100) + "PII:EMAIL:dead]]",
+			want:  "[[" + strings.Repeat("~", 99) + "PII:EMAIL:dead]]",
+		},
+		{
+			name:  "non_spoof_100_tildes_verbatim",
+			input: "§" + strings.Repeat("~", 100) + "zzzz",
+			want:  "§" + strings.Repeat("~", 100) + "zzzz",
+		},
+		{
+			name:  "non_spoof_100_tildes_at_eof",
+			input: "§" + strings.Repeat("~", 100),
+			want:  "§" + strings.Repeat("~", 100),
+		},
+	}
+
+	formats := []config.PlaceholderFormat{
+		config.FormatSectionSeq,
+		config.FormatSectionHex,
+	}
+
+	for _, fmtType := range formats {
+		for _, tc := range cases {
+			t.Run(string(fmtType)+"/"+tc.name, func(t *testing.T) {
+				whole := NewReInjector(fmtType, nil, false)
+				gotWhole := whole.Feed(tc.input) + whole.Flush()
+				if gotWhole != tc.want {
+					t.Fatalf("whole feed mismatch:\nwant: %q\ngot:  %q", tc.want, gotWhole)
+				}
+
+				oneByte := NewReInjector(fmtType, nil, false)
+				got1 := feedOneByteAtATime(oneByte, tc.input)
+				if got1 != tc.want {
+					t.Fatalf("1-byte chunk mismatch:\nwant: %q\ngot:  %q", tc.want, got1)
+				}
+
+				// Also confirm parity with non-streaming UnescapeSpoofedPlaceholders.
+				if unesc := redact.UnescapeSpoofedPlaceholders(tc.input); unesc != tc.want {
+					t.Fatalf("non-streaming unescape mismatch:\nwant: %q\ngot:  %q", tc.want, unesc)
+				}
+			})
+		}
+	}
 }

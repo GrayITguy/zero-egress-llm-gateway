@@ -202,14 +202,14 @@ entity_tiers:
     - MRN
     - ICD10_CODE
     - CPT_CODE
+    - STREET_ADDRESS
+    - ZIP_CODE
     - EXACT_LITERAL
   tier2_ner:
     - PERSON
     - DOB
     - AGE_OVER_89
     - CLINICAL_DATE
-    - STREET_ADDRESS
-    - ZIP_CODE
     - FACILITY
 
 profiles:
@@ -250,14 +250,14 @@ profiles:
       MRN:              { action: REDACT_REVERSIBLE, min_confidence: 0.80, customer_pattern_recommended: true }
       ICD10_CODE:       { action: ALLOW, min_confidence: 0.90, rationale: "Diagnosis codes are clinical content, not a Safe Harbor identifier by themselves; kept so the model can reason. Switch to REDACT_REVERSIBLE if customer policy requires." }
       CPT_CODE:         { action: ALLOW, min_confidence: 0.90, rationale: "Procedure codes are clinical/billing content, not identifiers by themselves." }
+      STREET_ADDRESS:   { action: REDACT_REVERSIBLE, min_confidence: 0.85 }
+      ZIP_CODE:         { action: REDACT_REVERSIBLE, min_confidence: 0.85, context_required: true }
       EXACT_LITERAL:    { action: REDACT_REVERSIBLE, min_confidence: 1.00, source: "customer_dictionary", case_sensitive: false }
     tier2_ner:
       PERSON:         { action: REDACT_REVERSIBLE, min_confidence: 0.40 }
       DOB:            { action: REDACT_REVERSIBLE, min_confidence: 0.40 }
       AGE_OVER_89:    { action: REDACT_REVERSIBLE, min_confidence: 0.45 }
       CLINICAL_DATE:  { action: REDACT_REVERSIBLE, min_confidence: 0.45 }
-      STREET_ADDRESS: { action: REDACT_REVERSIBLE, min_confidence: 0.45 }
-      ZIP_CODE:       { action: REDACT_REVERSIBLE, min_confidence: 0.50 }
       FACILITY:       { action: REDACT_REVERSIBLE, min_confidence: 0.50 }
     ner_notes: "Low min_confidence values intentionally bias toward recall (over-redaction is preferred to leakage). Thresholds are starting values to be tuned by ML Eval on synthetic PHI; recall targets are acceptance gates, not measured claims."
 
@@ -298,14 +298,14 @@ profiles:
       MRN:              { action: REDACT_REVERSIBLE, min_confidence: 0.85, customer_pattern_recommended: true }
       ICD10_CODE:       { action: ALLOW, min_confidence: 0.90 }
       CPT_CODE:         { action: ALLOW, min_confidence: 0.90 }
+      STREET_ADDRESS:   { action: REDACT_REVERSIBLE, min_confidence: 0.85 }
+      ZIP_CODE:         { action: REDACT_REVERSIBLE, min_confidence: 0.85, context_required: true }
       EXACT_LITERAL:    { action: REDACT_REVERSIBLE, min_confidence: 1.00, source: "customer_dictionary", case_sensitive: false }
     tier2_ner:
       PERSON:         { action: REDACT_REVERSIBLE, min_confidence: 0.50 }
       DOB:            { action: REDACT_REVERSIBLE, min_confidence: 0.50 }
       AGE_OVER_89:    { action: REDACT_REVERSIBLE, min_confidence: 0.55 }
       CLINICAL_DATE:  { action: AUDIT_ONLY,        min_confidence: 0.70 }
-      STREET_ADDRESS: { action: REDACT_REVERSIBLE, min_confidence: 0.55 }
-      ZIP_CODE:       { action: REDACT_REVERSIBLE, min_confidence: 0.60 }
       FACILITY:       { action: AUDIT_ONLY,        min_confidence: 0.70 }
 
   # -------------------------------------------------------------------------
@@ -356,14 +356,14 @@ profiles:
       MRN:              { action: AUDIT_ONLY, min_confidence: 0.80 }
       ICD10_CODE:       { action: AUDIT_ONLY, min_confidence: 0.90 }
       CPT_CODE:         { action: AUDIT_ONLY, min_confidence: 0.90 }
+      STREET_ADDRESS:   { action: AUDIT_ONLY, min_confidence: 0.85 }
+      ZIP_CODE:         { action: AUDIT_ONLY, min_confidence: 0.85, context_required: true }
       EXACT_LITERAL:    { action: AUDIT_ONLY, min_confidence: 1.00, source: "customer_dictionary", case_sensitive: false }
     tier2_ner:
       PERSON:         { action: AUDIT_ONLY, min_confidence: 0.40 }
       DOB:            { action: AUDIT_ONLY, min_confidence: 0.40 }
       AGE_OVER_89:    { action: AUDIT_ONLY, min_confidence: 0.45 }
       CLINICAL_DATE:  { action: AUDIT_ONLY, min_confidence: 0.45 }
-      STREET_ADDRESS: { action: AUDIT_ONLY, min_confidence: 0.45 }
-      ZIP_CODE:       { action: AUDIT_ONLY, min_confidence: 0.50 }
       FACILITY:       { action: AUDIT_ONLY, min_confidence: 0.50 }
 
 # ---------------------------------------------------------------------------

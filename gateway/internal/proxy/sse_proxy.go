@@ -36,6 +36,7 @@ func streamSSE(
 	sr := sse.NewStreamReInjector(store.Format(), store.Lookup)
 
 	writeLine := func(line string) error {
+		// #nosec G705 -- text/event-stream API proxy response (not HTML).
 		if _, err := io.WriteString(w, line); err != nil {
 			return err
 		}

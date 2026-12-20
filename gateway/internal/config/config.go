@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -112,7 +113,8 @@ func (c *Config) IsSessionMode() bool {
 func Load(path string) (*Config, error) {
 	cfg := Default()
 	if path != "" {
-		raw, err := os.ReadFile(path)
+		// #nosec G304 -- operator-configured startup config file path.
+		raw, err := os.ReadFile(filepath.Clean(path))
 		if err != nil {
 			return nil, fmt.Errorf("read config %q: %w", path, err)
 		}

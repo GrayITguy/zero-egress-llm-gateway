@@ -15,11 +15,18 @@ type LookupFunc func(placeholder string) ([]byte, bool)
 // placeholders (§P<seq> for per_request, §<8hex> for session) and unescapes anti-spoofing
 // markers across ALL 5 placeholder syntaxes and arbitrary byte boundaries (including 1-byte
 // chunks), with optional JSON string escaping for tool arguments.
+//
+// Long runs of '~' after a spoof opener (<, [[, §) are counted statefully in O(1) memory
+// (tildeLead + tildeCount) rather than buffered in buf, so synthetic inputs like
+// "§" + 59*"~" + "0000" (or 10,000 tildes) never exceed maxHoldbackBytes and unescape
+// identically across whole-string and 1-byte chunked feeds.
 type ReInjector struct {
 	format          config.PlaceholderFormat
 	lookup          LookupFunc
 	jsonEscape      bool
 	buf             []byte
+	tildeLead       []byte
+	tildeCount      int
 	rehydratedCount int
 }
 
@@ -37,6 +44,18 @@ func (r *ReInjector) RehydratedCount() int {
 	return r.rehydratedCount
 }
 
+var (
+	leadAngle   = []byte("<")
+	leadBracket = []byte("[[")
+	leadSection = []byte{0xC2, 0xA7}
+)
+
+func writeTildes(out *bytes.Buffer, n int) {
+	for i := 0; i < n; i++ {
+		out.WriteByte('~')
+	}
+}
+
 // Feed ingests the next delta chunk and returns all bytes safe to emit immediately.
 // Zero bytes are held when no placeholder or spoof-escape opener prefix is present.
 func (r *ReInjector) Feed(chunk string) string {
@@ -48,7 +67,43 @@ func (r *ReInjector) Feed(chunk string) string {
 	var out bytes.Buffer
 	out.Grow(len(r.buf))
 
-	for len(r.buf) > 0 {
+	for {
+		// Active O(1)-memory tilde run state: consume any '~' bytes and resolve the tail.
+		if r.tildeLead != nil {
+			for len(r.buf) > 0 && r.buf[0] == '~' {
+				r.tildeCount++
+				r.buf = r.buf[1:]
+			}
+			if len(r.buf) == 0 {
+				break
+			}
+			st, consume, emitTail := matchSpoofTail(r.tildeLead, r.buf)
+			switch st {
+			case matchPrefix:
+				// Need at most 3 more bytes to decide the tail; wait for next chunk.
+				return out.String()
+			case matchComplete:
+				out.Write(r.tildeLead)
+				writeTildes(&out, r.tildeCount-1)
+				out.Write(emitTail)
+				r.buf = r.buf[consume:]
+				r.tildeLead = nil
+				r.tildeCount = 0
+				continue
+			default:
+				// Not a spoof escape: emit opener + all tildes verbatim and re-process r.buf.
+				out.Write(r.tildeLead)
+				writeTildes(&out, r.tildeCount)
+				r.tildeLead = nil
+				r.tildeCount = 0
+				continue
+			}
+		}
+
+		if len(r.buf) == 0 {
+			break
+		}
+
 		idx := indexNextOpener(r.buf)
 		if idx == -1 {
 			out.Write(r.buf)
@@ -60,12 +115,16 @@ func (r *ReInjector) Feed(chunk string) string {
 			r.buf = r.buf[idx:]
 		}
 
-		// Check all 5 spoof escape syntaxes first so escaped caller text never hits the vault.
-		spStatus, spLen, spUnescaped := matchAnySpoof(r.buf)
-		if spStatus == matchComplete {
-			out.Write(spUnescaped)
-			r.buf = r.buf[spLen:]
+		// Enter O(1) tilde-counting state as soon as we see "<~", "[[~", or "§~".
+		if lead, prefixOnly := matchSpoofOpenerTilde(r.buf); lead != nil {
+			r.tildeLead = lead
+			r.tildeCount = 0
+			r.buf = r.buf[len(lead):]
 			continue
+		} else if prefixOnly {
+			// Partial opener ("<", "[", "[[", 0xC2, or "§") waiting for next byte.
+			// Check whether it's also a complete placeholder (not possible for 1-2 byte prefixes).
+			break
 		}
 
 		// Check active canonical placeholder syntax.
@@ -76,7 +135,7 @@ func (r *ReInjector) Feed(chunk string) string {
 			continue
 		}
 
-		if (spStatus == matchPrefix || phStatus == matchPrefix) && len(r.buf) < maxHoldbackBytes {
+		if phStatus == matchPrefix && len(r.buf) < maxHoldbackBytes {
 			break
 		}
 
@@ -92,23 +151,31 @@ func (r *ReInjector) Feed(chunk string) string {
 // Flush resolves the complete §P<digits> token before draining any remaining bytes.
 // Guarantees zero dropped characters.
 func (r *ReInjector) Flush() string {
-	if len(r.buf) == 0 {
+	if r.tildeLead == nil && len(r.buf) == 0 {
 		return ""
 	}
-	if r.format == config.FormatSectionSeq {
-		if phLen := matchSectionSeqAtEOF(r.buf); phLen > 0 {
-			var out bytes.Buffer
-			r.emitPlaceholder(&out, r.buf[:phLen])
-			if phLen < len(r.buf) {
-				out.Write(r.buf[phLen:])
-			}
-			r.buf = r.buf[:0]
-			return out.String()
-		}
+	var out bytes.Buffer
+	if r.tildeLead != nil {
+		out.Write(r.tildeLead)
+		writeTildes(&out, r.tildeCount)
+		r.tildeLead = nil
+		r.tildeCount = 0
 	}
-	res := string(r.buf)
-	r.buf = r.buf[:0]
-	return res
+	if len(r.buf) > 0 {
+		if r.format == config.FormatSectionSeq {
+			if phLen := matchSectionSeqAtEOF(r.buf); phLen > 0 {
+				r.emitPlaceholder(&out, r.buf[:phLen])
+				if phLen < len(r.buf) {
+					out.Write(r.buf[phLen:])
+				}
+				r.buf = r.buf[:0]
+				return out.String()
+			}
+		}
+		out.Write(r.buf)
+		r.buf = r.buf[:0]
+	}
+	return out.String()
 }
 
 func (r *ReInjector) emitPlaceholder(out *bytes.Buffer, rawTok []byte) {
@@ -144,91 +211,101 @@ func indexNextOpener(b []byte) int {
 	return -1
 }
 
-type spoofKind int
-
-const (
-	spoofTails spoofKind = iota
-	spoofSectionSeq
-	spoofSectionHex
-)
-
-type spoofSpec struct {
-	lead  []byte
-	tails [][]byte
-	kind  spoofKind
-}
-
-var allSpoofSpecs = []spoofSpec{
-	{lead: []byte("<"), tails: [][]byte{[]byte("P:")}, kind: spoofTails},
-	{lead: []byte("[["), tails: [][]byte{[]byte("PII_"), []byte("PII:")}, kind: spoofTails},
-	{lead: []byte{0xC2, 0xA7}, kind: spoofSectionSeq}, // §~P<hex> (§P<seq> and retired §P<hex>)
-	{lead: []byte{0xC2, 0xA7}, kind: spoofSectionHex}, // §~<4+hex>
-}
-
-func matchAnySpoof(b []byte) (matchStatus, int, []byte) {
-	anyPrefix := false
-	for _, spec := range allSpoofSpecs {
-		st, n, unesc := matchOneSpoof(b, spec)
-		if st == matchComplete {
-			return matchComplete, n, unesc
+// matchSpoofOpenerTilde checks whether b starts with "<~", "[[~", or "§~".
+// If b is a strict prefix of one of those (e.g. "<", "[", "[[", 0xC2, "§"),
+// it returns (nil, true) so Feed holds back until the next byte arrives.
+func matchSpoofOpenerTilde(b []byte) (lead []byte, prefixOnly bool) {
+	switch b[0] {
+	case '<':
+		if len(b) == 1 {
+			return nil, true
 		}
-		if st == matchPrefix {
-			anyPrefix = true
+		if b[1] == '~' {
+			return leadAngle, false
 		}
+		return nil, false
+
+	case '[':
+		if len(b) == 1 {
+			return nil, true
+		}
+		if b[1] != '[' {
+			return nil, false
+		}
+		if len(b) == 2 {
+			return nil, true
+		}
+		if b[2] == '~' {
+			return leadBracket, false
+		}
+		return nil, false
+
+	case 0xC2:
+		if len(b) == 1 {
+			return nil, true
+		}
+		if b[1] != 0xA7 {
+			return nil, false
+		}
+		if len(b) == 2 {
+			return nil, true
+		}
+		if b[2] == '~' {
+			return leadSection, false
+		}
+		return nil, false
 	}
-	if anyPrefix {
-		return matchPrefix, 0, nil
-	}
-	return matchNone, 0, nil
+	return nil, false
 }
 
-func matchOneSpoof(b []byte, spec spoofSpec) (matchStatus, int, []byte) {
-	lead := spec.lead
-	if len(b) < len(lead) {
-		if bytes.HasPrefix(lead, b) {
+// matchSpoofTail checks the bytes immediately following (tildeLead + '~'+).
+// On matchComplete it returns the number of bytes to consume from rem and the slice to emit.
+func matchSpoofTail(lead, rem []byte) (matchStatus, int, []byte) {
+	switch lead[0] {
+	case '<':
+		tail := []byte("P:")
+		if len(rem) < len(tail) {
+			if bytes.HasPrefix(tail, rem) {
+				return matchPrefix, 0, nil
+			}
+			return matchNone, 0, nil
+		}
+		if bytes.Equal(rem[:len(tail)], tail) {
+			return matchComplete, len(tail), tail
+		}
+		return matchNone, 0, nil
+
+	case '[':
+		tails := [][]byte{[]byte("PII_"), []byte("PII:")}
+		anyPrefix := false
+		for _, tail := range tails {
+			if len(rem) < len(tail) {
+				if bytes.HasPrefix(tail, rem) {
+					anyPrefix = true
+				}
+				continue
+			}
+			if bytes.Equal(rem[:len(tail)], tail) {
+				return matchComplete, len(tail), tail
+			}
+		}
+		if anyPrefix {
 			return matchPrefix, 0, nil
 		}
 		return matchNone, 0, nil
-	}
-	if !bytes.Equal(b[:len(lead)], lead) {
-		return matchNone, 0, nil
-	}
 
-	i := len(lead)
-	tildes := 0
-	for i < len(b) && b[i] == '~' {
-		tildes++
-		i++
-	}
-	if i == len(b) {
-		return matchPrefix, 0, nil
-	}
-	if tildes == 0 {
-		return matchNone, 0, nil
-	}
-
-	rem := b[i:]
-	switch spec.kind {
-	case spoofSectionSeq:
-		// Escaped §~P followed by any hex char: covers canonical §P<seq> and retired §P<hex>.
-		if rem[0] != 'P' {
+	case 0xC2:
+		// 1) §~P<hex> (covers canonical §P<seq> and retired §P<hex>)
+		if rem[0] == 'P' {
+			if len(rem) < 2 {
+				return matchPrefix, 0, nil
+			}
+			if isHexByte(rem[1]) {
+				return matchComplete, 2, rem[:2]
+			}
 			return matchNone, 0, nil
 		}
-		if len(rem) < 2 {
-			return matchPrefix, 0, nil
-		}
-		if !isHexByte(rem[1]) {
-			return matchNone, 0, nil
-		}
-		unesc := make([]byte, 0, len(lead)+tildes+1)
-		unesc = append(unesc, lead...)
-		for k := 0; k < tildes-1; k++ {
-			unesc = append(unesc, '~')
-		}
-		unesc = append(unesc, 'P', rem[1])
-		return matchComplete, i + 2, unesc
-
-	case spoofSectionHex:
+		// 2) §~<4+hex>
 		if len(rem) < 4 {
 			for _, c := range rem {
 				if !isHexByte(c) {
@@ -238,40 +315,11 @@ func matchOneSpoof(b []byte, spec spoofSpec) (matchStatus, int, []byte) {
 			return matchPrefix, 0, nil
 		}
 		if isHexByte(rem[0]) && isHexByte(rem[1]) && isHexByte(rem[2]) && isHexByte(rem[3]) {
-			unesc := make([]byte, 0, len(lead)+tildes)
-			unesc = append(unesc, lead...)
-			for k := 0; k < tildes-1; k++ {
-				unesc = append(unesc, '~')
-			}
-			unesc = append(unesc, rem[0])
-			return matchComplete, i + 1, unesc
-		}
-		return matchNone, 0, nil
-
-	default:
-		anyPrefix := false
-		for _, tail := range spec.tails {
-			if len(rem) < len(tail) {
-				if bytes.HasPrefix(tail, rem) {
-					anyPrefix = true
-				}
-				continue
-			}
-			if bytes.Equal(rem[:len(tail)], tail) {
-				unesc := make([]byte, 0, len(lead)+tildes-1+len(tail))
-				unesc = append(unesc, lead...)
-				for k := 0; k < tildes-1; k++ {
-					unesc = append(unesc, '~')
-				}
-				unesc = append(unesc, tail...)
-				return matchComplete, i + len(tail), unesc
-			}
-		}
-		if anyPrefix {
-			return matchPrefix, 0, nil
+			return matchComplete, 1, rem[:1]
 		}
 		return matchNone, 0, nil
 	}
+	return matchNone, 0, nil
 }
 
 func (r *ReInjector) matchPlaceholder(b []byte) (matchStatus, int) {

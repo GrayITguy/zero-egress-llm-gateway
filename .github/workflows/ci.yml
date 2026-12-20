@@ -2,7 +2,7 @@ name: Gateway CI & Zero-CVE Gate
 
 on:
   push:
-    branches: ["main", "fix/*"]
+    branches: ["main", "fix/*", "feat/*"]
   pull_request:
     branches: ["main"]
 
@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   test-build-cve-gate:
-    name: Go Test, Fuzz, Static Build & Zero Listed NVD CVE Gate
+    name: Go Test, Fuzz, SAST, Static Build & Zero Listed NVD CVE Gate
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -20,12 +20,12 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
       - name: Setup Go 1.27.5
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: "1.27.5"
           cache-dependency-path: gateway/go.sum
@@ -33,11 +33,20 @@ jobs:
       - name: Verify Go modules
         run: go mod verify
 
+      - name: Verify embedded policy parity
+        working-directory: .
+        run: diff -u compliance/redaction-policy-defaults.yaml gateway/internal/policy/defaults.yaml
+
       - name: Run unit & race tests
         run: go test -race -count=1 ./...
 
       - name: Run SSE 1-byte holdback fuzzer (10s)
         run: go test -fuzz=FuzzSSEReInjector -fuzztime=10s ./internal/sse/...
+
+      - name: Run gosec SAST gate (fail on Medium/High)
+        run: |
+          go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
+          gosec -severity medium -confidence medium ./...
 
       - name: Build static binaries (CGO_ENABLED=0, default + onnx tag)
         run: |
@@ -74,6 +83,11 @@ jobs:
       - name: Build Docker image
         run: docker build -t compliance-gateway:ci .
 
+      - name: Cosign digest & signing readiness check
+        run: |
+          chmod +x ./scripts/cosign-sign-verify.sh
+          ./scripts/cosign-sign-verify.sh --verify-digest-only compliance-gateway:ci
+
       - name: Run Trivy container image scan (NVD all severities, no ignores)
         run: |
           trivy image             --scanners vuln             --vuln-severity-source nvd             --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL             --ignore-unfixed=false             --ignorefile /dev/null             --exit-code 1             compliance-gateway:ci
@@ -86,12 +100,12 @@ jobs:
           trivy sbom             --vuln-severity-source nvd             --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL             --ignore-unfixed=false             --ignorefile /dev/null             --exit-code 1             sbom.cdx.json
 
       - name: Upload CycloneDX SBOM artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: gateway-sbom-cyclonedx
           path: gateway/sbom.cdx.json
 
       - name: Run gitleaks secret scan
-        uses: gitleaks/gitleaks-action@v2
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
