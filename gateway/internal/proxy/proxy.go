@@ -586,6 +586,7 @@ func (g *Gateway) handleProxy(provider Provider, upstreamBase, path string) http
 		upReq.Header.Set("Accept-Encoding", "identity")
 
 		upStart := time.Now()
+		// #nosec G704 -- upstream URL is validated against HTTPS-only host allowlist, private IP denylist, and disabled redirects.
 		upResp, err := g.client.Do(upReq)
 		upMs := msSince(upStart)
 		if err != nil {
@@ -676,7 +677,9 @@ func (g *Gateway) handleProxy(provider Provider, upstreamBase, path string) http
 				outBody = respBody
 			}
 			w.Header().Del("Content-Length")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
 			w.WriteHeader(upResp.StatusCode)
+			// #nosec G705 -- JSON API proxy response with X-Content-Type-Options: nosniff (not HTML).
 			_, _ = w.Write(outBody)
 		}
 		rehydrateMs := msSince(rehydrateStart)

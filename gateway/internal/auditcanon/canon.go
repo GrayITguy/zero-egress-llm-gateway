@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
+	"encoding/binary"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -493,12 +494,11 @@ func NewUUIDv7() string {
 	var b [16]byte
 	_, _ = rand.Read(b[:])
 
-	b[0] = byte(ms >> 40)
-	b[1] = byte(ms >> 32)
-	b[2] = byte(ms >> 24)
-	b[3] = byte(ms >> 16)
-	b[4] = byte(ms >> 8)
-	b[5] = byte(ms)
+	var ts [8]byte
+	if ms > 0 {
+		binary.BigEndian.PutUint64(ts[:], uint64(ms))
+	}
+	copy(b[0:6], ts[2:8])
 
 	b[6] = 0x70 | byte((seq>>8)&0x0F)
 	b[7] = byte(seq & 0xFF)

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -92,7 +93,8 @@ func LoadFile(path, profileID string) (*ActivePolicy, error) {
 	if strings.TrimSpace(path) == "" {
 		return LoadDefault(profileID)
 	}
-	raw, err := os.ReadFile(path)
+	// #nosec G304 -- operator-configured startup policy file path.
+	raw, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
 		return nil, fmt.Errorf("read policy file %q: %w", path, err)
 	}
