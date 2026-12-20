@@ -131,20 +131,22 @@ func indexNextOpener(b []byte) int {
 }
 
 type spoofSpec struct {
-	lead  []byte
-	tails [][]byte
+	lead    []byte
+	tails   [][]byte
+	hexTail bool // tail is a single ASCII hex digit (bare §<hex> anti-oracle form)
 }
 
 var allSpoofSpecs = []spoofSpec{
 	{lead: []byte("<"), tails: [][]byte{[]byte("P:")}},
 	{lead: []byte("[["), tails: [][]byte{[]byte("PII_"), []byte("PII:")}},
 	{lead: []byte{0xC2, 0xA7}, tails: [][]byte{[]byte("P")}},
+	{lead: []byte{0xC2, 0xA7}, hexTail: true}, // bare §~<hex> (compact §<8hex> form)
 }
 
 func matchAnySpoof(b []byte) (matchStatus, int, []byte) {
 	anyPrefix := false
 	for _, spec := range allSpoofSpecs {
-		st, n, unesc := matchOneSpoof(b, spec.lead, spec.tails)
+		st, n, unesc := matchOneSpoof(b, spec.lead, spec.tails, spec.hexTail)
 		if st == matchComplete {
 			return matchComplete, n, unesc
 		}
@@ -158,7 +160,7 @@ func matchAnySpoof(b []byte) (matchStatus, int, []byte) {
 	return matchNone, 0, nil
 }
 
-func matchOneSpoof(b, lead []byte, tails [][]byte) (matchStatus, int, []byte) {
+func matchOneSpoof(b, lead []byte, tails [][]byte, hexTail bool) (matchStatus, int, []byte) {
 	if len(b) < len(lead) {
 		if bytes.HasPrefix(lead, b) {
 			return matchPrefix, 0, nil
@@ -183,6 +185,30 @@ func matchOneSpoof(b, lead []byte, tails [][]byte) (matchStatus, int, []byte) {
 	}
 
 	rem := b[i:]
+	if hexTail {
+		if len(rem) < 4 {
+			hexPrefix := true
+			for _, c := range rem {
+				if !isHexByte(c) {
+					hexPrefix = false
+				}
+			}
+			if hexPrefix {
+				return matchPrefix, 0, nil
+			}
+			return matchNone, 0, nil
+		}
+		if isHexByte(rem[0]) && isHexByte(rem[1]) && isHexByte(rem[2]) && isHexByte(rem[3]) {
+			unesc := make([]byte, 0, len(lead)+tildes)
+			unesc = append(unesc, lead...)
+			for k := 0; k < tildes-1; k++ {
+				unesc = append(unesc, '~')
+			}
+			unesc = append(unesc, rem[0])
+			return matchComplete, i + 1, unesc
+		}
+		return matchNone, 0, nil
+	}
 	anyPrefix := false
 	for _, tail := range tails {
 		if len(rem) < len(tail) {
@@ -316,6 +342,10 @@ func matchBracketPlaceholder(b []byte) (matchStatus, int) {
 		i++
 	}
 	return matchPrefix, 0
+}
+
+func isHexByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
 func isLowerHex(c byte) bool {

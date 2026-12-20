@@ -248,9 +248,113 @@ func (sw *statusTrackingWriter) Flush() {
 	}
 }
 
+func (sw *statusTrackingWriter) Unwrap() http.ResponseWriter { return sw.ResponseWriter }
+
+// auditGateWriter buffers the entire client response until the audit record has been
+// durably written, so that when audit_required=true no un-audited response is ever
+// delivered. Streaming (SSE) responses switch to pass-through via startStreaming after
+// a pre-flight audit record has been written.
+type auditGateWriter struct {
+	http.ResponseWriter
+	status      int
+	buf         bytes.Buffer
+	streaming   bool
+	wroteHeader bool
+}
+
+func (a *auditGateWriter) WriteHeader(code int) {
+	if a.streaming {
+		if !a.wroteHeader {
+			a.wroteHeader = true
+			a.ResponseWriter.WriteHeader(code)
+		}
+		return
+	}
+	if a.status == 0 {
+		a.status = code
+	}
+}
+
+func (a *auditGateWriter) Write(b []byte) (int, error) {
+	if a.streaming {
+		if !a.wroteHeader {
+			a.wroteHeader = true
+			a.ResponseWriter.WriteHeader(http.StatusOK)
+		}
+		return a.ResponseWriter.Write(b)
+	}
+	return a.buf.Write(b)
+}
+
+func (a *auditGateWriter) Flush() {
+	if a.streaming {
+		if f, ok := a.ResponseWriter.(http.Flusher); ok {
+			f.Flush()
+		}
+	}
+}
+
+func (a *auditGateWriter) Unwrap() http.ResponseWriter { return a.ResponseWriter }
+
+// commit writes the buffered non-streaming response to the client.
+func (a *auditGateWriter) commit() {
+	if a.streaming {
+		return
+	}
+	status := a.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	a.ResponseWriter.WriteHeader(status)
+	_, _ = a.ResponseWriter.Write(a.buf.Bytes())
+	a.streaming = true // mark delivered
+}
+
+// failClosed discards any buffered response and sends HTTP 503 audit-unavailable.
+func (a *auditGateWriter) failClosed(reqID string) {
+	if a.streaming {
+		// Headers/body already on the wire: abort the stream immediately.
+		panic(http.ErrAbortHandler)
+	}
+	h := a.ResponseWriter.Header()
+	for k := range h {
+		h.Del(k)
+	}
+	h.Set("Content-Type", "application/json")
+	a.ResponseWriter.WriteHeader(http.StatusServiceUnavailable)
+	_, _ = fmt.Fprintf(a.ResponseWriter, "{\"error\":{\"type\":\"gateway_audit_unavailable\",\"message\":\"audit log write failed closed\",\"request_id\":%q}}\n", reqID)
+	a.streaming = true
+}
+
+func (a *auditGateWriter) startStreaming() {
+	a.streaming = true
+}
+
 func (g *Gateway) recoverMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sw := &statusTrackingWriter{ResponseWriter: w}
+		gate := &auditGateWriter{ResponseWriter: w}
+		if g.audit == nil || !g.audit.Required() {
+			gate.streaming = true // passthrough when audit is not required
+		}
+		auditFailed := false
+		gateCtx := context.WithValue(r.Context(), auditGateKey{}, &auditGateState{gate: gate, failed: &auditFailed})
+		r = r.WithContext(gateCtx)
+		sw := &statusTrackingWriter{ResponseWriter: gate}
+		defer func() {
+			if rec := recover(); rec != nil {
+				panic(rec)
+			}
+			if gate.streaming && gate.wroteHeader && auditFailed {
+				return
+			}
+			if !gate.streaming {
+				if auditFailed {
+					gate.failClosed("")
+				} else {
+					gate.commit()
+				}
+			}
+		}()
 		defer func() {
 			if rec := recover(); rec != nil {
 				reqID := newRequestID()
@@ -259,7 +363,7 @@ func (g *Gateway) recoverMiddleware(next http.Handler) http.Handler {
 					slog.String("request_id", reqID),
 					slog.String("path", r.URL.Path),
 				)
-				_ = g.emitAudit(audit.Entry{
+				if err := g.emitAudit(audit.Entry{
 					TenantID:          "default",
 					ActorIDHash:       actorHash(r),
 					RequestID:         reqID,
@@ -269,11 +373,13 @@ func (g *Gateway) recoverMiddleware(next http.Handler) http.Handler {
 					PolicyVersionHash: g.policyVersionHash(),
 					ActionTaken:       audit.ActionFailedClosed,
 					HTTPStatus:        http.StatusServiceUnavailable,
-				})
+				}); err != nil && g.audit.Required() {
+					markAuditFailure(r.Context())
+				}
 				if !sw.wroteHeader {
-					w.Header().Set("Content-Type", "application/json")
-					w.WriteHeader(http.StatusServiceUnavailable)
-					_, _ = fmt.Fprintf(w, "{\"error\":{\"type\":\"gateway_redaction_unavailable\",\"message\":\"redaction failed closed\",\"request_id\":%q}}\n", reqID)
+					sw.Header().Set("Content-Type", "application/json")
+					sw.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = fmt.Fprintf(sw, "{\"error\":{\"type\":\"gateway_redaction_unavailable\",\"message\":\"redaction failed closed\",\"request_id\":%q}}\n", reqID)
 				}
 			}
 		}()
@@ -335,7 +441,7 @@ func (g *Gateway) handleProxy(provider Provider, upstreamBase, path string) http
 		// Runtime upstream URL scheme + host allowlist check.
 		if err := g.cfg.ValidateUpstreamURL("upstream_url", upstreamBase); err != nil {
 			g.metrics.IncFailClosed("upstream_policy_rejected")
-			_ = g.emitAudit(audit.Entry{
+			if err := g.emitAudit(audit.Entry{
 				TenantID:          tenantID,
 				ActorIDHash:       aHash,
 				RequestID:         reqID,
@@ -346,7 +452,9 @@ func (g *Gateway) handleProxy(provider Provider, upstreamBase, path string) http
 				ActionTaken:       audit.ActionFailedClosed,
 				LatencyMs:         audit.LatencyMs{Total: msSince(start)},
 				HTTPStatus:        http.StatusServiceUnavailable,
-			})
+			}); err != nil && g.audit.Required() {
+				markAuditFailure(r.Context())
+			}
 			g.writeError(w, provider, reqID, path, http.StatusServiceUnavailable, "upstream_not_allowed", "configured upstream violates egress policy", start, 0, false, "upstream_policy_rejected")
 			return
 		}
@@ -372,7 +480,7 @@ func (g *Gateway) handleProxy(provider Provider, upstreamBase, path string) http
 		}
 		if err != nil {
 			g.metrics.IncFailClosed("vault_init_error")
-			_ = g.emitAudit(audit.Entry{
+			if err := g.emitAudit(audit.Entry{
 				TenantID:          tenantID,
 				ActorIDHash:       aHash,
 				RequestID:         reqID,
@@ -383,7 +491,9 @@ func (g *Gateway) handleProxy(provider Provider, upstreamBase, path string) http
 				ActionTaken:       audit.ActionFailedClosed,
 				LatencyMs:         audit.LatencyMs{Total: msSince(start)},
 				HTTPStatus:        http.StatusServiceUnavailable,
-			})
+			}); err != nil && g.audit.Required() {
+				markAuditFailure(r.Context())
+			}
 			g.writeError(w, provider, reqID, path, http.StatusServiceUnavailable, "gateway_redaction_unavailable", "redaction failed closed", start, 0, false, "vault_init_error")
 			return
 		}
@@ -396,7 +506,7 @@ func (g *Gateway) handleProxy(provider Provider, upstreamBase, path string) http
 			var blockedErr *redact.BlockedError
 			if errors.As(err, &blockedErr) {
 				g.metrics.IncRedaction(blockedErr.EntityType, string(redact.ModeBlock), 1)
-				_ = g.emitAudit(audit.Entry{
+				if err := g.emitAudit(audit.Entry{
 					TenantID:          tenantID,
 					ActorIDHash:       aHash,
 					RequestID:         reqID,
@@ -413,7 +523,9 @@ func (g *Gateway) handleProxy(provider Provider, upstreamBase, path string) http
 					PayloadDigests: audit.PayloadDigests{SanitizedPromptSHA256: audit.SHA256Prefixed(nil)},
 					LatencyMs:      audit.LatencyMs{Redact: redactMs, Total: msSince(start)},
 					HTTPStatus:     http.StatusUnprocessableEntity,
-				})
+				}); err != nil && g.audit.Required() {
+					markAuditFailure(r.Context())
+				}
 				g.writeBlockedError(w, provider, reqID, path, blockedErr.EntityType, start)
 				return
 			}
@@ -422,7 +534,7 @@ func (g *Gateway) handleProxy(provider Provider, upstreamBase, path string) http
 				return
 			}
 			g.metrics.IncFailClosed("redaction_error")
-			_ = g.emitAudit(audit.Entry{
+			if err := g.emitAudit(audit.Entry{
 				TenantID:          tenantID,
 				ActorIDHash:       aHash,
 				RequestID:         reqID,
@@ -433,7 +545,9 @@ func (g *Gateway) handleProxy(provider Provider, upstreamBase, path string) http
 				ActionTaken:       audit.ActionFailedClosed,
 				LatencyMs:         audit.LatencyMs{Redact: redactMs, Total: msSince(start)},
 				HTTPStatus:        http.StatusServiceUnavailable,
-			})
+			}); err != nil && g.audit.Required() {
+				markAuditFailure(r.Context())
+			}
 			g.writeError(w, provider, reqID, path, http.StatusServiceUnavailable, "gateway_redaction_unavailable", "redaction failed closed", start, 0, false, "redaction_error")
 			return
 		}
@@ -471,7 +585,7 @@ func (g *Gateway) handleProxy(provider Provider, upstreamBase, path string) http
 		upResp, err := g.client.Do(upReq)
 		upMs := msSince(upStart)
 		if err != nil {
-			_ = g.emitAudit(audit.Entry{
+			if err := g.emitAudit(audit.Entry{
 				TenantID:          tenantID,
 				ActorIDHash:       aHash,
 				RequestID:         reqID,
@@ -484,7 +598,9 @@ func (g *Gateway) handleProxy(provider Provider, upstreamBase, path string) http
 				PayloadDigests:    audit.PayloadDigests{SanitizedPromptSHA256: audit.SHA256Prefixed(redactedBody)},
 				LatencyMs:         audit.LatencyMs{Redact: redactMs, Upstream: upMs, Total: msSince(start)},
 				HTTPStatus:        http.StatusServiceUnavailable,
-			})
+			}); err != nil && g.audit.Required() {
+				markAuditFailure(r.Context())
+			}
 			g.writeError(w, provider, reqID, path, http.StatusBadGateway, "upstream_error", "upstream request failed", start, stats.TotalRedacted, stats.Stream, "")
 			return
 		}
@@ -502,6 +618,38 @@ func (g *Gateway) handleProxy(provider Provider, upstreamBase, path string) http
 		if isSSE {
 			g.metrics.IncActiveSSE()
 			defer g.metrics.DecActiveSSE()
+			// Pre-flight audit BEFORE any stream bytes/headers reach the client, so an
+			// unaudited stream is never started when audit_required=true.
+			preAction := audit.ActionAllowed
+			if stats.TotalRedacted > 0 {
+				preAction = audit.ActionRedactedAndForwarded
+			} else if stats.AuditOnlyCount > 0 {
+				preAction = audit.ActionShadowLogged
+			}
+			if err := g.emitAudit(audit.Entry{
+				TenantID:          tenantID,
+				ActorIDHash:       aHash,
+				RequestID:         reqID,
+				UpstreamProvider:  provider.AuditProvider(),
+				UpstreamModel:     stats.Model,
+				PolicyID:          g.policyID(),
+				PolicyVersionHash: g.policyVersionHash(),
+				ActionTaken:       preAction,
+				RedactionSummary:  buildRedactionSummary(stats, 0),
+				PayloadDigests:    audit.PayloadDigests{SanitizedPromptSHA256: audit.SHA256Prefixed(redactedBody)},
+				LatencyMs:         audit.LatencyMs{Redact: redactMs, Upstream: upMs, Total: msSince(start)},
+				HTTPStatus:        upResp.StatusCode,
+			}); err != nil {
+				g.logger.Error("audit_emit_failed", slog.String("request_id", reqID))
+				if g.audit.Required() {
+					g.metrics.IncFailClosed("audit_write_failed")
+					g.writeError(w, provider, reqID, path, http.StatusServiceUnavailable, "gateway_audit_unavailable", "audit log write failed closed", start, 0, true, "audit_write_failed")
+					return
+				}
+			}
+			if gate := auditGateFrom(r.Context()); gate != nil {
+				gate.startStreaming()
+			}
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.Header().Set("Cache-Control", "no-cache")
 			w.WriteHeader(upResp.StatusCode)
@@ -543,7 +691,7 @@ func (g *Gateway) handleProxy(provider Provider, upstreamBase, path string) http
 			statusForAudit = http.StatusServiceUnavailable
 		}
 
-		if err := g.emitAudit(audit.Entry{
+		if err := g.emitCompletionAudit(isSSE, audit.Entry{
 			TenantID:          tenantID,
 			ActorIDHash:       aHash,
 			RequestID:         reqID,
@@ -563,6 +711,12 @@ func (g *Gateway) handleProxy(provider Provider, upstreamBase, path string) http
 			HTTPStatus: statusForAudit,
 		}); err != nil {
 			g.logger.Error("audit_emit_failed", slog.String("request_id", reqID))
+			if g.audit.Required() {
+				markAuditFailure(r.Context())
+				if isSSE {
+					g.metrics.IncFailClosed("audit_write_failed")
+				}
+			}
 		}
 
 		g.metrics.IncRequest(string(provider), upResp.StatusCode)
@@ -675,15 +829,42 @@ func (g *Gateway) writeError(
 	)
 }
 
+type auditGateKey struct{}
+
+type auditGateState struct {
+	gate   *auditGateWriter
+	failed *bool
+}
+
+// emitCompletionAudit writes the post-response record for non-streaming responses.
+// SSE streams are audited pre-flight (before headers are sent).
+func (g *Gateway) emitCompletionAudit(isSSE bool, e audit.Entry) error {
+	if isSSE {
+		return nil
+	}
+	return g.emitAudit(e)
+}
+
 func (g *Gateway) emitAudit(e audit.Entry) error {
 	if g.audit == nil {
 		return nil
 	}
-	returnErr := error(nil)
-	if _, err := g.audit.Emit(e); err != nil {
-		returnErr = err
+	_, err := g.audit.Emit(e)
+	return err
+}
+
+// auditFailedRequired marks the request so the buffered response is replaced by 503.
+func markAuditFailure(ctx context.Context) {
+	if st, ok := ctx.Value(auditGateKey{}).(*auditGateState); ok {
+		*st.failed = true
 	}
-	return returnErr
+}
+
+func auditGateFrom(ctx context.Context) *auditGateWriter {
+	if st, ok := ctx.Value(auditGateKey{}).(*auditGateState); ok {
+		return st.gate
+	}
+	return nil
 }
 
 func (g *Gateway) policyID() string {
