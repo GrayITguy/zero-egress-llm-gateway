@@ -125,7 +125,7 @@ func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(`{"status":"ok"}`))
+	_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok", "engine": s.engine.Name()})
 }
 
 func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request) {
@@ -172,7 +172,7 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	respPayload, err := json.Marshal(redact.NERBatchResponse{Results: results})
+	respPayload, err := json.Marshal(redact.NERBatchResponse{Engine: s.engine.Name(), Results: results})
 	if err != nil {
 		s.writeJSONError(w, http.StatusInternalServerError, "marshal_error", len(req.Segments), totalSpans, start)
 		return

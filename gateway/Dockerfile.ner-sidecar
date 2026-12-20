@@ -1,5 +1,6 @@
 # syntax=docker/dockerfile:1.7
-# Isolated Tier 2 NER sidecar container.
+# Isolated Tier 2 NER sidecar container (PR #5: UDS protocol & fail-closed scaffold;
+# deterministic pure-Go baseline engine, NOT ONNX inference; ONNX INT8 runtime lands in PR #6).
 # Builder is pinned by immutable @sha256 digest and verified against the Zero Listed
 # NIST NVD CVE Gate. Runtime stage is FROM scratch (0 OS packages, 0 OS-layer CVEs,
 # non-root UID 65532, CGO_ENABLED=0 static binary).

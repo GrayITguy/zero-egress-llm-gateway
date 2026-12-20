@@ -176,7 +176,9 @@ func NewWithAudit(
 		},
 	}
 
-	if cfg.NER.Required != nil && pipeline != nil {
+	// Explicit config may only tighten NER enforcement; it never downgrades a policy
+	// profile whose ner_required is true (startup validation rejects that case outright).
+	if cfg.NER.Required != nil && pipeline != nil && (*cfg.NER.Required || !pipeline.NERRequired()) {
 		pipeline.SetNERRequired(*cfg.NER.Required)
 	}
 	return &Gateway{

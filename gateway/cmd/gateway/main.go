@@ -99,6 +99,11 @@ func main() {
 		}
 	}
 
+	if err := cfg.ValidateNERRequiredAgainstPolicy(activePolicy.ProfileID, activePolicy.NERRequired); err != nil {
+		logger.Error("ner_required_downgrade_rejected", slog.String("error", err.Error()))
+		os.Exit(1)
+	}
+
 	pipeline := redact.NewPipelineWithPolicy(cfg.RedactionTimeout, cfg.TenantDictionaries, ner, activePolicy)
 	pipeline.SetNERRequired(cfg.EffectiveNERRequired(activePolicy.NERRequired))
 	gw := proxy.NewWithAudit(cfg, pipeline, sessions, reg, logger, auditLogger)

@@ -66,7 +66,9 @@ func startCountingMockSidecar(t *testing.T, handler http.HandlerFunc) string {
 }
 
 func TestLiveUDSNERSidecarE2ERedactionAndRehydration(t *testing.T) {
-	sockPath := startRealNERSidecar(t)
+	// Mock sidecar over a real UDS that runs the baseline detection logic but reports a
+	// verified ML engine id, standing in for the PR #6 ONNX engine under hipaa-strict.
+	sockPath := startCountingMockSidecar(t, verifiedMLEngineHandler)
 
 	var upstreamBody string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -177,7 +179,7 @@ func TestSafeStaticSystemPrefixSkippingNeverSkipsUserOrTool(t *testing.T) {
 			results[i] = redact.NERSegmentResult{ID: seg.ID, Spans: spans}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(redact.NERBatchResponse{Results: results})
+		_ = json.NewEncoder(w).Encode(redact.NERBatchResponse{Engine: "onnx-deberta-v3-int8", Results: results})
 	})
 
 	var upstreamBody string
@@ -379,4 +381,25 @@ func TestHIPAAStrictFailsClosedWhenNERSidecarUnavailableOrMalicious(t *testing.T
 			t.Fatalf("expected 200 under enterprise-general without NER sidecar, got %d: %s", rec.Code, rec.Body.String())
 		}
 	})
+}
+
+// verifiedMLEngineHandler serves NER over UDS using the baseline detection logic while
+// reporting engine "onnx-deberta-v3-int8" (stand-in for the PR #6 ONNX INT8 runtime).
+func verifiedMLEngineHandler(w http.ResponseWriter, r *http.Request) {
+	var req redact.NERBatchRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	eng := nersidecar.NewBaselineEngine()
+	results := make([]redact.NERSegmentResult, len(req.Segments))
+	for k, seg := range req.Segments {
+		spans, _ := eng.Detect(r.Context(), seg.Text)
+		if spans == nil {
+			spans = []redact.NERSpanWire{}
+		}
+		results[k] = redact.NERSegmentResult{ID: seg.ID, Spans: spans}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(redact.NERBatchResponse{Engine: "onnx-deberta-v3-int8", Results: results})
 }

@@ -1,4 +1,9 @@
 # Compliance-First AI Gateway + Isolated Tier 2 NER Sidecar (UDS)
+#
+# PR #5 SCOPE: Tier 2 NER UDS protocol & fail-closed scaffold ONLY. The sidecar runs the
+# deterministic pure-Go baseline engine ("baseline-pure-go-v0.1"), NOT ONNX inference.
+# Under hipaa-strict (ner_required: true) the gateway rejects the baseline engine and fails
+# closed (HTTP 503). The real ONNX INT8 runtime + weights land in PR #6.
 # Satisfies CSA Security Conditions #1-#7:
 # - Shared tmpfs Unix Domain Socket directory (/var/run/cag, mode 0700, uid/gid 65532:65532)
 # - ner-sidecar runs with network_mode: none, read_only: true, cap_drop: [ALL], no-new-privileges, ulimit core=0
@@ -33,7 +38,7 @@ services:
       - type: volume
         source: cag_uds_tmpfs
         target: /var/run/cag
-      # Mount verified ONNX model weights read-only:
+      # Mount verified model weights read-only (SHA-256 checked at startup; used by the PR #6 ONNX engine):
       # - ./models/model.onnx:/models/model.onnx:ro
     deploy:
       resources:

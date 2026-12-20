@@ -18,11 +18,10 @@ import (
 
 func main() {
 	socketPath := flag.String("socket", envOrDefault("NER_SOCKET_PATH", "/var/run/cag/ner.sock"), "Unix domain socket path")
-	modelPath := flag.String("model-path", strings.TrimSpace(os.Getenv("NER_MODEL_PATH")), "path to ONNX weights file (required unless --allow-builtin-test-engine)")
+	modelPath := flag.String("model-path", strings.TrimSpace(os.Getenv("NER_MODEL_PATH")), "path to model weights file (required; verified by SHA-256 before the UDS socket is created)")
 	modelSHA256 := flag.String("model-sha256", strings.TrimSpace(os.Getenv("NER_MODEL_SHA256")), "expected hex SHA-256 of model weights file")
 	maxReqBytes := flag.Int64("max-request-bytes", envInt64OrDefault("NER_MAX_REQUEST_BYTES", config.DefaultNERMaxRequestBytes), "max request body bytes")
 	maxRespBytes := flag.Int64("max-response-bytes", envInt64OrDefault("NER_MAX_RESPONSE_BYTES", config.DefaultNERMaxResponseBytes), "max response body bytes")
-	allowTestEngine := flag.Bool("allow-builtin-test-engine", false, "dev/test only: allow running builtin engine without external model weights")
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{
@@ -30,15 +29,18 @@ func main() {
 	}))
 
 	// CSA Condition #5: Verify model weights SHA-256 BEFORE opening the Unix Domain Socket.
-	// Production default fails closed if NER_MODEL_PATH or NER_MODEL_SHA256 is unset or mismatches.
-	if !*allowTestEngine || *modelPath != "" || *modelSHA256 != "" {
-		if err := nersidecar.VerifyModelWeightsSHA256(*modelPath, *modelSHA256); err != nil {
-			logger.Error("model_weight_verification_failed", slog.String("error", err.Error()))
-			os.Exit(1)
-		}
-		logger.Info("model_weight_verified", slog.Bool("sha256_ok", true))
+	// The production binary has no bypass: it fails closed if NER_MODEL_PATH or
+	// NER_MODEL_SHA256 is unset, unreadable, or mismatched.
+	if err := nersidecar.VerifyModelWeightsSHA256(*modelPath, *modelSHA256); err != nil {
+		logger.Error("model_weight_verification_failed", slog.String("error", err.Error()))
+		os.Exit(1)
 	}
+	logger.Info("model_weight_verified", slog.Bool("sha256_ok", true))
 
+	// PR #5 ships the Tier 2 NER UDS protocol & fail-closed scaffold only. The engine below
+	// is the deterministic pure-Go baseline ("baseline-pure-go-v0.1"); it is NOT ML inference.
+	// Gateways whose policy sets ner_required: true reject this engine (fail closed, HTTP 503).
+	// The real ONNX INT8 runtime and weights land in PR #6 behind the Engine interface.
 	engine := nersidecar.NewBaselineEngine()
 	srv, err := nersidecar.NewServer(nersidecar.ServerConfig{
 		SocketPath:       *socketPath,

@@ -8,8 +8,9 @@ import (
 )
 
 // Engine is the pluggable Tier 2 NER inference seam.
-// Pure-Go deployments use BaselineEngine for E2E verification; quantized INT8 ONNX Runtime
-// weights plug in via this interface without changing the UDS boundary or gateway binary.
+// PR #5 ships BaselineEngine, a deterministic pure-Go scaffold for protocol/E2E verification;
+// it is NOT ML inference. The quantized INT8 ONNX Runtime engine (PR #6) plugs in via this
+// interface without changing the UDS boundary or gateway binary.
 type Engine interface {
 	Name() string
 	Detect(ctx context.Context, text string) ([]redact.NERSpanWire, error)
@@ -32,9 +33,9 @@ var (
 	reFacility = regexp.MustCompile("\\b([A-Z][A-Za-z0-9'.-]+(?:\\s+[A-Z][A-Za-z0-9'.-]+){0,4}\\s+(?:Hospital|Medical Center|Health Center|Clinic|Infirmary|Health System|Memorial))\\b")
 )
 
-// BaselineEngine is a pure-Go, zero-dependency deterministic baseline NER engine
-// suitable for E2E sidecar verification and fallback testing until quantized ONNX
-// weights are mounted.
+// BaselineEngine is a pure-Go, zero-dependency deterministic scaffold engine
+// suitable for UDS protocol/E2E verification only. It reports "baseline-pure-go-v0.1",
+// which gateways under ner_required: true reject (fail closed).
 type BaselineEngine struct{}
 
 func NewBaselineEngine() *BaselineEngine { return &BaselineEngine{} }

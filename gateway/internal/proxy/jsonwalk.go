@@ -217,9 +217,11 @@ func (c *nerCollector) add(postTier1 string, isSystemRole, reversibleAllowed boo
 
 // redactJSONRequest validates top-level request structure and recursively redacts
 // ALL JSON string values anywhere in the payload in two phases:
-//   Phase 1: Tier 1 deterministic + tenant exact-literal redaction across all strings/keys.
-//   Phase 2: ONE batched Tier 2 NER RPC strictly on the post-Tier-1 prose segments
-//            (skipping only operator-verified static system-role prefixes).
+//
+//	Phase 1: Tier 1 deterministic + tenant exact-literal redaction across all strings/keys.
+//	Phase 2: ONE batched Tier 2 NER RPC strictly on the post-Tier-1 prose segments
+//	         (skipping only operator-verified static system-role prefixes).
+//
 // Non-message fields (metadata, user, id, tool_call_id, etc.) are strictly redacted
 // irreversibly (never entering the reversible vault) to enforce CSA Condition #4.
 func redactJSONRequest(
@@ -276,7 +278,7 @@ func redactJSONRequest(
 		collector = &nerCollector{matcher: sysMatcher}
 	}
 
-	redactedRoot, err := walkRedactValue(ctx, "", top, tenantID, pipeline, store, &stats, true, false, false, collector)
+	redactedRoot, err := walkRedactValue(ctx, "", top, tenantID, pipeline, store, &stats, true, false, false, false, collector)
 	if err != nil {
 		return nil, stats, err
 	}
@@ -315,6 +317,7 @@ func walkRedactValue(
 	isRoot bool,
 	reversibleAllowed bool,
 	inSystemRole bool,
+	topLevelMessageList bool,
 	collector *nerCollector,
 ) (any, error) {
 	switch v := val.(type) {
@@ -357,7 +360,7 @@ func walkRedactValue(
 				}
 				continue
 			}
-			rw, err := walkRedactValue(ctx, "", elem, tenantID, pipeline, store, stats, false, reversibleAllowed, inSystemRole, collector)
+			rw, err := walkRedactValue(ctx, "", elem, tenantID, pipeline, store, stats, false, reversibleAllowed, inSystemRole, topLevelMessageList, collector)
 			if err != nil {
 				return nil, err
 			}
@@ -367,10 +370,12 @@ func walkRedactValue(
 
 	case map[string]any:
 		// Determine whether this object is a verified system-role message.
-		// If this object explicitly carries a "role" field, ONLY role == "system" qualifies;
-		// user, assistant, tool, function, or any other role strictly forces objSystemRole = false.
+		// CSA #6 hardening: the "role" field is honored ONLY on top-level message objects
+		// (direct elements of the top-level "messages"/"input" arrays). Nested objects such as
+		// user content parts, tool results, or metadata can NEVER become system-role by
+		// carrying a nested "role": "system" field.
 		objSystemRole := inSystemRole
-		if roleVal, hasRole := v["role"]; hasRole {
+		if roleVal, hasRole := v["role"]; hasRole && topLevelMessageList {
 			roleStr, isStr := roleVal.(string)
 			objSystemRole = isStr && roleStr == "system"
 		}
@@ -440,7 +445,8 @@ func walkRedactValue(
 				continue
 			}
 
-			rw, err := walkRedactValue(ctx, k, elem, tenantID, pipeline, store, stats, false, childReversible, childSystemRole, collector)
+			childTopLevelMessageList := isRoot && (k == "messages" || k == "input")
+			rw, err := walkRedactValue(ctx, k, elem, tenantID, pipeline, store, stats, false, childReversible, childSystemRole, childTopLevelMessageList, collector)
 			if err != nil {
 				return nil, err
 			}

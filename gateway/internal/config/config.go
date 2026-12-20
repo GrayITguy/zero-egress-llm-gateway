@@ -76,12 +76,27 @@ func DefaultNERConfig() NERConfig {
 }
 
 // EffectiveNERRequired returns whether Tier 2 NER failures must fail closed (HTTP 503).
-// When NER.Required is explicitly set, that value wins; otherwise it inherits from the policy profile.
+// An explicit ner.required / GATEWAY_NER_REQUIRED value may only make enforcement stricter:
+// it can never downgrade a policy profile that sets ner_required: true (see
+// ValidateNERRequiredAgainstPolicy, which rejects such downgrades at startup).
 func (c *Config) EffectiveNERRequired(policyNERRequired bool) bool {
+	if policyNERRequired {
+		return true
+	}
 	if c != nil && c.NER.Required != nil {
 		return *c.NER.Required
 	}
 	return policyNERRequired
+}
+
+// ValidateNERRequiredAgainstPolicy fails closed at startup when the active policy requires
+// Tier 2 NER (e.g. hipaa-strict) but the operator explicitly set ner.required: false in YAML
+// or GATEWAY_NER_REQUIRED=false. Unset values inherit the policy's ner_required: true.
+func (c *Config) ValidateNERRequiredAgainstPolicy(profileID string, policyNERRequired bool) error {
+	if policyNERRequired && c != nil && c.NER.Required != nil && !*c.NER.Required {
+		return fmt.Errorf("ner.required=false (config ner.required or GATEWAY_NER_REQUIRED) is forbidden: policy profile %q sets ner_required: true and cannot be downgraded to Tier-1-only", profileID)
+	}
+	return nil
 }
 
 // TenantDictionary defines per-tenant exact-literal redaction rules.

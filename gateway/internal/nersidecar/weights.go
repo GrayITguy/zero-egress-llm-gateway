@@ -12,7 +12,7 @@ import (
 	"strings"
 )
 
-// VerifyModelWeightsSHA256 verifies the ONNX weights/model file at modelPath against
+// VerifyModelWeightsSHA256 verifies the model weights file at modelPath against
 // expectedHex using streaming SHA-256 and constant-time digest comparison.
 // It MUST succeed before the sidecar creates or binds its Unix Domain Socket.
 func VerifyModelWeightsSHA256(modelPath, expectedHex string) error {

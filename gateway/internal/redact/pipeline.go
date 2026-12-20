@@ -292,7 +292,12 @@ func (p *Pipeline) ApplyNERBatch(ctx context.Context, segments []NERSegmentTask,
 	}
 
 	var batchSpans [][]Span
-	if batcher, ok := p.ner.(BatchNERDetector); ok {
+	engine := ""
+	engineKnown := false
+	if reporter, ok := p.ner.(EngineReporter); ok {
+		batchSpans, engine, err = reporter.DetectBatchWithEngine(rctx, texts)
+		engineKnown = true
+	} else if batcher, ok := p.ner.(BatchNERDetector); ok {
 		batchSpans, err = batcher.DetectBatch(rctx, texts)
 	} else {
 		batchSpans = make([][]Span, len(texts))
@@ -308,6 +313,13 @@ func (p *Pipeline) ApplyNERBatch(ctx context.Context, segments []NERSegmentTask,
 			return nil, fmt.Errorf("%w: ner: %v", ErrFailClosed, err)
 		}
 		return passthrough(), nil
+	}
+	// CSA B1 (Path b): when the policy requires Tier 2 NER, only a verified ML engine
+	// (e.g. "onnx-*", delivered in PR #6) satisfies the requirement. The PR #5 scaffold
+	// engine "baseline-pure-go-v0.1", stub/test engines, or detectors that do not report
+	// an engine identifier fail closed. Non-required profiles accept the scaffold best-effort.
+	if err == nil && p.nerRequired && (!engineKnown || !IsVerifiedMLEngine(engine)) {
+		return nil, fmt.Errorf("%w: %v", ErrFailClosed, ErrNEREngineNotVerifiedML)
 	}
 	if len(batchSpans) != len(segments) {
 		if p.nerRequired {

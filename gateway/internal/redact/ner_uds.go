@@ -21,17 +21,35 @@ import (
 const nerBatchEndpointURL = "http://unix/v1/ner/batch"
 
 var (
-	ErrNERRequestTooLarge        = errors.New("ner request exceeds max_request_bytes")
-	ErrNERResponseTooLarge       = errors.New("ner response exceeds max_response_bytes")
-	ErrNERUnexpectedStatus       = errors.New("ner sidecar returned non-200 status")
-	ErrNERMalformedResponse      = errors.New("ner sidecar returned malformed JSON response")
-	ErrNERTooManySpans           = errors.New("ner sidecar returned more spans than max_spans_per_segment")
-	ErrNERInvalidSpanBounds      = errors.New("ner span has invalid byte bounds")
-	ErrNERInvalidUTF8Boundary    = errors.New("ner span splits a multibyte UTF-8 rune")
-	ErrNERDisallowedEntityType   = errors.New("ner span has disallowed entity_type")
-	ErrNERInvalidScore           = errors.New("ner span has invalid confidence score")
+	ErrNERRequestTooLarge         = errors.New("ner request exceeds max_request_bytes")
+	ErrNERResponseTooLarge        = errors.New("ner response exceeds max_response_bytes")
+	ErrNERUnexpectedStatus        = errors.New("ner sidecar returned non-200 status")
+	ErrNERMalformedResponse       = errors.New("ner sidecar returned malformed JSON response")
+	ErrNERTooManySpans            = errors.New("ner sidecar returned more spans than max_spans_per_segment")
+	ErrNERInvalidSpanBounds       = errors.New("ner span has invalid byte bounds")
+	ErrNERInvalidUTF8Boundary     = errors.New("ner span splits a multibyte UTF-8 rune")
+	ErrNERDisallowedEntityType    = errors.New("ner span has disallowed entity_type")
+	ErrNERInvalidScore            = errors.New("ner span has invalid confidence score")
 	ErrNERSpanOverlapsPlaceholder = errors.New("ner span overlaps existing placeholder or spoof-escape token")
+	ErrNERInvalidEngineID         = errors.New("ner sidecar returned missing or invalid engine identifier")
+	ErrNEREngineNotVerifiedML     = errors.New("ner sidecar engine is not a verified ML engine (required by policy)")
 )
+
+// reEngineID is the strict bounded ASCII schema for sidecar engine identifiers.
+var reEngineID = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+
+// IsVerifiedMLEngine reports whether engine identifies a verified ML inference engine.
+// Only "onnx-*" identifiers qualify; the PR #5 scaffold engine "baseline-pure-go-v0.1"
+// and any stub/test/empty identifier do NOT satisfy ner_required: true.
+func IsVerifiedMLEngine(engine string) bool {
+	return strings.HasPrefix(engine, "onnx-") && len(engine) > len("onnx-") && reEngineID.MatchString(engine)
+}
+
+// EngineReporter is optionally implemented by BatchNERDetector implementations that
+// report the sidecar's active engine identifier for each batch.
+type EngineReporter interface {
+	DetectBatchWithEngine(ctx context.Context, texts []string) ([][]Span, string, error)
+}
 
 // canonicalTier2Allowlist is the closed set of Tier 2 NER entity types aligned with
 // compliance/redaction-policy-defaults.yaml and compliance/audit-log-schema.json.
@@ -61,6 +79,7 @@ type NERSegmentInput struct {
 
 // NERBatchResponse is the JSON wire payload returned by the NER sidecar.
 type NERBatchResponse struct {
+	Engine  string             `json:"engine"`
 	Results []NERSegmentResult `json:"results"`
 }
 
@@ -186,8 +205,14 @@ func (c *UDSNERClient) Detect(ctx context.Context, text string) ([]Span, error) 
 // DetectBatch sends all post-Tier-1 prose segments in ONE batched UDS HTTP/JSON RPC
 // under a single end-to-end deadline (connect + write + read) and validates every span.
 func (c *UDSNERClient) DetectBatch(ctx context.Context, texts []string) ([][]Span, error) {
+	spans, _, err := c.DetectBatchWithEngine(ctx, texts)
+	return spans, err
+}
+
+// DetectBatchWithEngine performs the batched RPC and returns the validated sidecar engine id.
+func (c *UDSNERClient) DetectBatchWithEngine(ctx context.Context, texts []string) ([][]Span, string, error) {
 	if len(texts) == 0 {
-		return nil, nil
+		return nil, "", nil
 	}
 
 	reqBody := NERBatchRequest{
@@ -199,10 +224,10 @@ func (c *UDSNERClient) DetectBatch(ctx context.Context, texts []string) ([][]Spa
 
 	payload, err := json.Marshal(reqBody)
 	if err != nil {
-		return nil, fmt.Errorf("marshal ner batch request: %w", err)
+		return nil, "", fmt.Errorf("marshal ner batch request: %w", err)
 	}
 	if int64(len(payload)) > c.maxRequestBytes {
-		return nil, fmt.Errorf("%w: %d > %d", ErrNERRequestTooLarge, len(payload), c.maxRequestBytes)
+		return nil, "", fmt.Errorf("%w: %d > %d", ErrNERRequestTooLarge, len(payload), c.maxRequestBytes)
 	}
 
 	// Single end-to-end deadline covering connect + write + read.
@@ -211,7 +236,7 @@ func (c *UDSNERClient) DetectBatch(ctx context.Context, texts []string) ([][]Spa
 
 	httpReq, err := http.NewRequestWithContext(rctx, http.MethodPost, nerBatchEndpointURL, bytes.NewReader(payload))
 	if err != nil {
-		return nil, fmt.Errorf("construct ner request: %w", err)
+		return nil, "", fmt.Errorf("construct ner request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json")
@@ -219,45 +244,48 @@ func (c *UDSNERClient) DetectBatch(ctx context.Context, texts []string) ([][]Spa
 
 	resp, err := c.client.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("ner uds rpc failed: %w", err)
+		return nil, "", fmt.Errorf("ner uds rpc failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	// Enforce strict response byte cap.
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, c.maxResponseBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read ner response: %w", err)
+		return nil, "", fmt.Errorf("read ner response: %w", err)
 	}
 	if int64(len(raw)) > c.maxResponseBytes {
-		return nil, fmt.Errorf("%w: exceeded %d bytes", ErrNERResponseTooLarge, c.maxResponseBytes)
+		return nil, "", fmt.Errorf("%w: exceeded %d bytes", ErrNERResponseTooLarge, c.maxResponseBytes)
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%w: status=%d", ErrNERUnexpectedStatus, resp.StatusCode)
+		return nil, "", fmt.Errorf("%w: status=%d", ErrNERUnexpectedStatus, resp.StatusCode)
 	}
 
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var parsed NERBatchResponse
 	if err := dec.Decode(&parsed); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrNERMalformedResponse, err)
+		return nil, "", fmt.Errorf("%w: %v", ErrNERMalformedResponse, err)
 	}
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		return nil, fmt.Errorf("%w: trailing data", ErrNERMalformedResponse)
+		return nil, "", fmt.Errorf("%w: trailing data", ErrNERMalformedResponse)
 	}
 
+	if !reEngineID.MatchString(parsed.Engine) {
+		return nil, "", fmt.Errorf("%w: engine id must match strict ASCII schema", ErrNERInvalidEngineID)
+	}
 	if len(parsed.Results) != len(texts) {
-		return nil, fmt.Errorf("%w: expected %d results, got %d", ErrNERMalformedResponse, len(texts), len(parsed.Results))
+		return nil, "", fmt.Errorf("%w: expected %d results, got %d", ErrNERMalformedResponse, len(texts), len(parsed.Results))
 	}
 
 	seen := make([]bool, len(texts))
 	out := make([][]Span, len(texts))
 	for _, segRes := range parsed.Results {
 		if segRes.ID < 0 || segRes.ID >= len(texts) {
-			return nil, fmt.Errorf("%w: invalid segment id %d", ErrNERMalformedResponse, segRes.ID)
+			return nil, "", fmt.Errorf("%w: invalid segment id %d", ErrNERMalformedResponse, segRes.ID)
 		}
 		if seen[segRes.ID] {
-			return nil, fmt.Errorf("%w: duplicate segment id %d", ErrNERMalformedResponse, segRes.ID)
+			return nil, "", fmt.Errorf("%w: duplicate segment id %d", ErrNERMalformedResponse, segRes.ID)
 		}
 		seen[segRes.ID] = true
 
@@ -269,12 +297,12 @@ func (c *UDSNERClient) DetectBatch(ctx context.Context, texts []string) ([][]Spa
 			c.maxSpansPerSegment,
 		)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		out[segRes.ID] = validated
 	}
 
-	return out, nil
+	return out, parsed.Engine, nil
 }
 
 // ValidateNERSpans strictly validates untrusted spans returned by the NER sidecar
