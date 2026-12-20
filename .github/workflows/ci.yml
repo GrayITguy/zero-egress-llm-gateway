@@ -167,9 +167,24 @@ jobs:
                   ],
               })
 
-          # 2. Native Debian C/C++ runtime libraries copied into FROM scratch
+          # 2. Declare the Debian release the native .so files came from. Without an
+          #    operating-system component Trivy reports OS family "none" and silently
+          #    skips the pkg:deb components below, so the audit would not cover them.
           distro_id = prov["distro_id"]
           distro_ver = prov["distro_version_id"]
+          if not any(c.get("type") == "operating-system" for c in comps):
+              comps.append({
+                  "bom-ref": f"os-{distro_id}-{distro_ver}",
+                  "type": "operating-system",
+                  "name": distro_id,
+                  "version": distro_ver,
+                  "properties": [
+                      {"name": "cag:provenance", "value": "option-a-native-runtime"},
+                      {"name": "cag:distro_codename", "value": prov.get("distro_codename", "")},
+                  ],
+              })
+
+          # 3. Native Debian C/C++ runtime libraries copied into FROM scratch
           arch = prov["arch"]
           for pkg in prov["debian_packages"]:
               purl = f"pkg:deb/{distro_id}/{pkg['name']}@{pkg['version']}?arch={arch}&distro={distro_id}-{distro_ver}"
@@ -199,8 +214,23 @@ jobs:
             --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL \
             --ignore-unfixed=false \
             --ignorefile /dev/null \
+            --list-all-pkgs \
             --exit-code 1 \
             sbom-ner-sidecar.cdx.json
+
+          # Fail closed if Trivy did not actually evaluate the Debian native libraries.
+          trivy sbom --quiet --format json --list-all-pkgs sbom-ner-sidecar.cdx.json > /tmp/ner-sbom-audit.json
+          python3 - <<'PYEOF'
+          import json, sys
+          res = json.load(open("/tmp/ner-sbom-audit.json")).get("Results", [])
+          scanned = {p["Name"] for r in res if r.get("Class") == "os-pkgs" for p in (r.get("Packages") or [])}
+          required = {"libc6", "libstdc++6", "libgcc-s1"}
+          missing = sorted(required - scanned)
+          print("Debian native packages evaluated by trivy sbom:", sorted(scanned))
+          if missing:
+              print("ERROR: trivy sbom did not evaluate:", missing, file=sys.stderr)
+              sys.exit(1)
+          PYEOF
 
       - name: Smoke test ner-sidecar FROM scratch runtime (ONNX Runtime linkage, UID 65532)
         if: always()

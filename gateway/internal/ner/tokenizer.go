@@ -22,7 +22,7 @@ const (
 	// DefaultGLiNERModelSHA256 is the pinned SHA-256 of onnx-community/gliner_small-v2.1 onnx/model_int8.onnx.
 	DefaultGLiNERModelSHA256 = "c76c90920547fd937aaf505e7f2de5ec73168bf1c25abbb55a298104cb061400"
 	// DefaultGLiNERTokenizerSHA256 is the pinned SHA-256 of onnx-community/gliner_small-v2.1 tokenizer.json.
-	DefaultGLiNERTokenizerSHA256 = "677203884d026e721115cf0daccf70ec4239545a13d6619e3e66d7151e0c9ce3"
+	DefaultGLiNERTokenizerSHA256 = "677203884d026e721115cf0daccf70ec4239545a13d6619e3e66d7151e0c9ce3" // gitleaks:allow (public pinned SHA-256 digest of tokenizer.json, not a secret)
 
 	unigramUnkPenalty = 10.0
 	metaspaceRune     = "▁"
