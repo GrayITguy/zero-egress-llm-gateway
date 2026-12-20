@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"strings"
 
+	"compliance-gateway/gateway/internal/audit"
 	"compliance-gateway/gateway/internal/redact"
 	"compliance-gateway/gateway/internal/sse"
 	"compliance-gateway/gateway/internal/vault"
@@ -54,15 +56,14 @@ var (
 	reSafeNameVal       = regexp.MustCompile("^[a-zA-Z0-9_.-]{1,64}$")
 )
 
-// safeStructuralKeys are well-known protocol enum/identifier keys that MUST NOT be mutated
-// ONLY when their value matches reSafeStructuralVal. Any value containing spaces, emails,
-// or other free text still goes through full redaction.
-var safeStructuralKeys = map[string]bool{
-	"model":            true,
+// safeEnumKeys are protocol enum keys whose values are skipped ONLY when the value is a
+// strict non-PII enum token (letters, '_', '-', '.', max 32 chars, no '@', no ':').
+// Identifier-bearing keys such as "id", "tool_call_id" and "model" are NEVER exempt:
+// they always go through the redaction pipeline (opaque IDs like "msg_01XYZ" match no
+// detector and pass through untouched, while "123-45-6789" or "bob@example.com" are redacted).
+var safeEnumKeys = map[string]bool{
 	"role":             true,
 	"type":             true,
-	"id":               true,
-	"tool_call_id":     true,
 	"tool_choice":      true,
 	"encoding_format":  true,
 	"stop_reason":      true,
@@ -73,17 +74,31 @@ var safeStructuralKeys = map[string]bool{
 	"source_type":      true,
 }
 
+var (
+	reSafeEnumVal   = regexp.MustCompile("^[a-zA-Z][a-zA-Z_.-]{0,31}$")
+	reSafeModelSlug = regexp.MustCompile("^[a-zA-Z0-9._:/-]{1,128}$")
+	reModelPIIDigits = regexp.MustCompile("(^|[^0-9])([0-9]{3}-?[0-9]{2}-?[0-9]{4}|[0-9]{3}-[0-9]{3}-[0-9]{4}|[0-9]{10,})([^0-9]|$)")
+)
+
 func shouldSkipRedaction(key, val string) bool {
 	if val == "" {
 		return true
 	}
 	if key == "name" {
-		return reSafeNameVal.MatchString(val)
+		return reSafeNameVal.MatchString(val) && !reModelPIIDigits.MatchString(val)
 	}
-	if safeStructuralKeys[key] {
-		return reSafeStructuralVal.MatchString(val)
+	if safeEnumKeys[key] {
+		return reSafeEnumVal.MatchString(val)
 	}
 	return false
+}
+
+// safeModelForAudit returns the model only if it is a safe slug with no PII-like content.
+func safeModelForAudit(m string) string {
+	if !reSafeModelSlug.MatchString(m) || strings.Contains(m, "@") || reModelPIIDigits.MatchString(m) {
+		return "unknown"
+	}
+	return audit.SanitizeModel(m)
 }
 
 // redactJSONRequest validates top-level request structure and recursively redacts
@@ -133,7 +148,8 @@ func redactJSONRequest(
 		stats.Stream = streamVal
 	}
 	if modelVal, ok := top["model"].(string); ok && modelVal != "" {
-		stats.Model = modelVal
+		// Never copy the raw caller-supplied model into audit metadata before redaction.
+		stats.Model = safeModelForAudit(modelVal)
 	}
 
 	redactedRoot, err := walkRedactValue(ctx, "", top, tenantID, pipeline, store, &stats)
@@ -161,6 +177,11 @@ func walkRedactValue(
 ) (any, error) {
 	switch v := val.(type) {
 	case string:
+		if key == "model" && safeModelForAudit(v) == v {
+			// Safe model slug (no '@', no spaces, no SSN/phone-like digits). Dated slugs
+			// such as "gpt-4o-2024-08-06" must reach the provider untouched.
+			return v, nil
+		}
 		if shouldSkipRedaction(key, v) {
 			return v, nil
 		}
@@ -185,11 +206,26 @@ func walkRedactValue(
 	case map[string]any:
 		out := make(map[string]any, len(v))
 		for k, elem := range v {
+			// Redact object keys as well as values: PII used as a key (e.g.
+			// metadata: {"bob@example.com": "x"}) must never reach upstream raw,
+			// and a credential used as a key triggers the policy BLOCK.
+			rk := k
+			if k != "" && !safeSchemaKeys[k] {
+				res, err := pipeline.Redact(ctx, tenantID, k, store)
+				if err != nil {
+					return nil, err
+				}
+				mergeStats(stats, res)
+				rk = res.Text
+			}
+			if _, dup := out[rk]; dup {
+				return nil, fmt.Errorf("%w: object key collision after redaction", redact.ErrFailClosed)
+			}
 			rw, err := walkRedactValue(ctx, k, elem, tenantID, pipeline, store, stats)
 			if err != nil {
 				return nil, err
 			}
-			out[k] = rw
+			out[rk] = rw
 		}
 		return out, nil
 
@@ -254,10 +290,25 @@ func walkRehydrateValue(key string, val any, store vault.Store, rehydrated *int)
 	case map[string]any:
 		out := make(map[string]any, len(v))
 		for k, elem := range v {
-			out[k] = walkRehydrateValue(k, elem, store, rehydrated)
+			rk := k
+			if !safeSchemaKeys[k] {
+				rk = walkRehydrateValue("", k, store, rehydrated).(string)
+			}
+			if _, dup := out[rk]; dup {
+				rk = k
+			}
+			out[rk] = walkRehydrateValue(k, elem, store, rehydrated)
 		}
 		return out
 	default:
 		return v
 	}
+}
+
+// safeSchemaKeys are fixed protocol field names that are never caller-controlled PII
+// and are skipped by key redaction purely as a fast path. Any other key is scanned.
+var safeSchemaKeys = map[string]bool{
+	"model": true, "messages": true, "role": true, "content": true, "type": true,
+	"stream": true, "temperature": true, "max_tokens": true, "tools": true,
+	"function": true, "parameters": true, "system": true, "input": true,
 }

@@ -44,7 +44,7 @@ var (
 	reGoogleKey   = regexp.MustCompile("\\bAIza[0-9A-Za-z\\-_]{35}\\b")
 	reGitHubKey   = regexp.MustCompile("\\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})\\b")
 	reSlackKey    = regexp.MustCompile("\\bxox[baprs]-[0-9A-Za-z-]{10,}\\b")
-	reJWT         = regexp.MustCompile("\\beyJ[A-Za-z0-9_-]{4,}\\.eyJ[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]{4,}\\b")
+	reJWT         = regexp.MustCompile("\\beyJ[A-Za-z0-9_-]{4,}\\.eyJ[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]*(?:\\b|$)")
 	reBearer      = regexp.MustCompile("(?i)\\bBearer\\s+[A-Za-z0-9._~+/=-]{20,}")
 	reDBConn      = regexp.MustCompile("(?i)\\b(?:postgres|postgresql|mysql|mongodb(?:\\+srv)?|redis|rediss|amqp|amqps|mssql|sqlserver)://[^\\s'\"<>]+")
 	reURLCreds    = regexp.MustCompile("(?i)\\bhttps?://[^:\\s/@'\"]+:[^@\\s'\"]+@[^\\s'\"<>]+")

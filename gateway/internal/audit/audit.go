@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -221,7 +222,10 @@ func SHA256Prefixed(b []byte) string {
 var (
 	reSHA256   = regexp.MustCompile("^sha256:[0-9a-f]{64}$")
 	reToken    = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
-	reModel    = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$")
+	// reModel deliberately excludes "@" and whitespace so emails/free text can never be written as upstream_model.
+	reModel    = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+	reModelSSN = regexp.MustCompile("(^|[^0-9])[0-9]{3}-?[0-9]{2}-?[0-9]{4}([^0-9]|$)")
+	reModelTel = regexp.MustCompile("(^|[^0-9])[0-9]{3}-[0-9]{3}-[0-9]{4}([^0-9]|$)")
 	rePolicyID = regexp.MustCompile("^[a-z0-9][a-z0-9._-]{0,63}$")
 )
 
@@ -244,14 +248,20 @@ func sanitizeToken(s, fallback string, maxLen int) string {
 	return fallback
 }
 
+// SanitizeModel returns s only if it is a safe model slug (no "@", no spaces) and
+// does not embed SSN/phone-like digit patterns; otherwise "unknown".
+func SanitizeModel(s string) string {
+	if s == "" || len(s) > 128 || !reModel.MatchString(s) {
+		return "unknown"
+	}
+	if strings.Contains(s, "@") || reModelSSN.MatchString(s) || reModelTel.MatchString(s) {
+		return "unknown"
+	}
+	return s
+}
+
 func sanitizeModel(s string) string {
-	if len(s) > 128 {
-		s = s[:128]
-	}
-	if reModel.MatchString(s) {
-		return s
-	}
-	return "unknown"
+	return SanitizeModel(s)
 }
 
 func sanitizePolicyID(s string) string {
