@@ -1,6 +1,7 @@
 package config
 
 import (
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -101,6 +102,39 @@ func (c *Config) EffectiveNERRequired(policyNERRequired bool) bool {
 func (c *Config) ValidateNERRequiredAgainstPolicy(profileID string, policyNERRequired bool) error {
 	if policyNERRequired && c != nil && c.NER.Required != nil && !*c.NER.Required {
 		return fmt.Errorf("ner.required=false (config ner.required or GATEWAY_NER_REQUIRED) is forbidden: policy profile %q sets ner_required: true and cannot be downgraded to Tier-1-only", profileID)
+	}
+	return nil
+}
+
+// ValidateNERVerificationAgainstPolicy locks the regulated Tier 2 verification
+// settings at startup (CSA B2). When the active policy sets ner_required: true
+// (e.g. hipaa-strict), any config/env override that weakens verification fails
+// closed with a startup error:
+//   - ner.allowed_engines empty, or containing anything other than the approved
+//     regulated engine(s) (DefaultNERAllowedEngine);
+//   - ner.expected_model_sha256 not equal to the pinned regulated model digest;
+//   - ner.min_confidence above the regulated floor (DefaultNERMinConfidence).
+//
+// Non-regulated profiles (ner_required: false, e.g. enterprise-general) remain
+// fully configurable.
+func (c *Config) ValidateNERVerificationAgainstPolicy(profileID string, policyNERRequired bool) error {
+	if !policyNERRequired || c == nil {
+		return nil
+	}
+	if len(c.NER.AllowedEngines) == 0 {
+		return fmt.Errorf("ner.allowed_engines is empty: policy profile %q (ner_required: true) requires exactly the approved regulated engine %q", profileID, DefaultNERAllowedEngine)
+	}
+	for _, eng := range c.NER.AllowedEngines {
+		if strings.TrimSpace(eng) != DefaultNERAllowedEngine {
+			return fmt.Errorf("ner.allowed_engines contains %q: policy profile %q (ner_required: true) permits only the approved regulated engine %q", eng, profileID, DefaultNERAllowedEngine)
+		}
+	}
+	got := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(c.NER.ExpectedModelSHA256)), "sha256:")
+	if subtle.ConstantTimeCompare([]byte(got), []byte(DefaultNERExpectedModelSHA256)) != 1 {
+		return fmt.Errorf("ner.expected_model_sha256 does not match the pinned regulated model digest: policy profile %q (ner_required: true) forbids overriding it", profileID)
+	}
+	if c.NER.MinConfidence > DefaultNERMinConfidence {
+		return fmt.Errorf("ner.min_confidence=%v exceeds the regulated floor %v: policy profile %q (ner_required: true) forbids raising the Tier 2 confidence threshold", c.NER.MinConfidence, DefaultNERMinConfidence, profileID)
 	}
 	return nil
 }

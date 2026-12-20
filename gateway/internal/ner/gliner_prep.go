@@ -20,7 +20,6 @@ const (
 	GLiNERMaxWidth    = 12
 	GLiNERChunkSize   = 750
 	GLiNERChunkOvlap  = 60
-	GLiNERMaxChars    = 6000
 	GLiNERDefaultConf = 0.40
 )
 

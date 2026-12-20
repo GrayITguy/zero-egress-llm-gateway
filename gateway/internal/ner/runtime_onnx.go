@@ -1,9 +1,8 @@
 //go:build onnx && cgo
 
 // Package ner holds the Tier 2 NER ONNX Runtime binding used ONLY by the
-// isolated ner-sidecar binary. PR #6 Phase 1 is a container/linkage spike:
-// it proves the pinned Microsoft ONNX Runtime C API loads and executes inside
-// the FROM scratch sidecar image. Model inference lands in Phase 2.
+// isolated ner-sidecar binary. It loads the pinned Microsoft ONNX Runtime C API
+// inside the FROM scratch sidecar image for GLiNER Small v2.1 INT8 inference.
 //
 // The core gateway never imports this package, and default builds
 // (CGO_ENABLED=0, no "onnx" tag) compile only the stub in runtime_stub.go.

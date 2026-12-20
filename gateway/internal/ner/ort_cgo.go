@@ -239,6 +239,8 @@ type GLiNEREngine struct {
 	tokenizer   *DebertaTokenizer
 	modelSHA256 string
 	threshold   float64
+
+	promptSubtokens int
 }
 
 // NewGLiNEREngine verifies both model_int8.onnx and tokenizer.json SHA-256 digests,
@@ -284,12 +286,19 @@ func NewGLiNEREngine(cfg GLiNERConfig) (*GLiNEREngine, error) {
 		return nil, fmt.Errorf("onnxruntime create session: %s", C.GoString(cErr))
 	}
 
+	promptIDs, _, _ := tok.TokenizeGLiNER(GLiNERPromptWords, nil)
 	return &GLiNEREngine{
-		handle:      handle,
-		tokenizer:   tok,
-		modelSHA256: verifiedModelHex,
-		threshold:   threshold,
+		handle:          handle,
+		tokenizer:       tok,
+		modelSHA256:     verifiedModelHex,
+		threshold:       threshold,
+		promptSubtokens: len(promptIDs),
 	}, nil
+}
+
+// wordSubtokens returns the subtoken count of one GLiNER word.
+func (e *GLiNEREngine) wordSubtokens(word string) int {
+	return len(e.tokenizer.EncodeWord(word))
 }
 
 // Name returns the exact verified ML engine identifier.
@@ -320,8 +329,10 @@ func (e *GLiNEREngine) runChunk(ctx context.Context, chunkText string) ([]RawSpa
 	if len(words) == 0 {
 		return nil, nil
 	}
+	// Fail closed instead of silently truncating: PlanGLiNERChunks guarantees these
+	// limits, and this is a defense-in-depth check.
 	if len(words) > GLiNERMaxWords {
-		words = words[:GLiNERMaxWords]
+		return nil, fmt.Errorf("%w: chunk_words=%d max=%d", ErrNERSegmentTooLarge, len(words), GLiNERMaxWords)
 	}
 	wordTexts := make([]string, len(words))
 	for i, w := range words {
@@ -329,6 +340,9 @@ func (e *GLiNEREngine) runChunk(ctx context.Context, chunkText string) ([]RawSpa
 	}
 
 	inputIDs, attentionMask, wordsMask := e.tokenizer.TokenizeGLiNER(GLiNERPromptWords, wordTexts)
+	if len(inputIDs) > DeBERTaMaxSubtokens {
+		return nil, fmt.Errorf("%w: chunk_subtokens=%d max=%d", ErrNERTokenWindowExceeded, len(inputIDs), DeBERTaMaxSubtokens)
+	}
 	if len(inputIDs) == 0 {
 		return nil, nil
 	}
@@ -383,8 +397,14 @@ func (e *GLiNEREngine) Detect(ctx context.Context, text string) ([]redact.NERSpa
 		return nil, nil
 	}
 
-	scanText := TruncateRunes(text, GLiNERMaxChars)
-	chunks := ChunkText(scanText, GLiNERChunkSize, GLiNERChunkOvlap)
+	// CSA B1: never silently truncate. The full segment is split into overlapping
+	// chunks that each fit the 384-word / 512-subtoken window; segments that cannot
+	// be processed safely return an error (sidecar -> HTTP 413/422 -> gateway fail closed).
+	scanText := text
+	chunks, err := PlanGLiNERChunks(text, e.promptSubtokens, e.wordSubtokens)
+	if err != nil {
+		return nil, err
+	}
 	if len(chunks) == 0 {
 		return nil, nil
 	}

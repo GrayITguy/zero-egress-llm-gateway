@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"compliance-gateway/gateway/internal/config"
+	"compliance-gateway/gateway/internal/ner"
 	"compliance-gateway/gateway/internal/redact"
 )
 
@@ -169,7 +170,17 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request) {
 	for i, seg := range req.Segments {
 		spans, detErr := s.engine.Detect(r.Context(), seg.Text)
 		if detErr != nil {
-			s.writeJSONError(w, http.StatusInternalServerError, "inference_error", len(req.Segments), totalSpans, start)
+			// CSA B1: oversized / unprocessable segments are rejected explicitly
+			// (413 / 422) instead of being silently truncated. Any non-200 is a hard
+			// NER failure for the gateway (fail closed under ner_required: true).
+			switch {
+			case errors.Is(detErr, ner.ErrNERSegmentTooLarge):
+				s.writeJSONError(w, http.StatusRequestEntityTooLarge, "segment_too_large", len(req.Segments), totalSpans, start)
+			case errors.Is(detErr, ner.ErrNERTokenWindowExceeded):
+				s.writeJSONError(w, http.StatusUnprocessableEntity, "token_window_exceeded", len(req.Segments), totalSpans, start)
+			default:
+				s.writeJSONError(w, http.StatusInternalServerError, "inference_error", len(req.Segments), totalSpans, start)
+			}
 			return
 		}
 		if spans == nil {
