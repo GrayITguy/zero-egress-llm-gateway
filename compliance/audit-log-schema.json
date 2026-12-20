@@ -1,0 +1,189 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://[brand].com/schemas/audit-log-entry/0.1/audit-log-schema.json",
+  "title": "[BRAND] Gateway tamper-evident audit log entry (NDJSON, schema_version 0.1)",
+  "description": "One NDJSON line = one gateway request outcome. Strict zero-plaintext design: every object sets additionalProperties=false, so raw prompt, completion, detected values, placeholder mappings or free-text error messages are rejected by validation. Only counts, enums, opaque IDs, keyed hashes and digests are permitted. Hash-chain rules (prev_hash/entry_hash/hmac_sig linkage) are semantic and are enforced by gateway-audit-verify, not by this schema.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "event_id", "timestamp_utc", "tenant_id", "actor_id_hash",
+    "request_id", "upstream_provider", "upstream_model", "policy_id", "policy_version_hash",
+    "action_taken", "redaction_summary", "compression_summary", "payload_digests",
+    "latency_ms", "http_status", "prev_hash", "entry_hash"
+  ],
+  "properties": {
+    "schema_version": { "const": "0.1" },
+    "event_id": {
+      "description": "UUIDv7 (RFC 9562): version nibble 7, RFC variant 8/9/a/b. Time-ordered, so monotonicity is checkable.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "timestamp_utc": {
+      "description": "RFC 3339 UTC timestamp, 'Z' suffix required (no local offsets), optional fractional seconds up to nanoseconds.",
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+    },
+    "tenant_id": {
+      "description": "Opaque customer-assigned tenant identifier. Charset is restricted so free text cannot be smuggled here.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$"
+    },
+    "actor_id_hash": {
+      "description": "'sha256:' + lowercase hex of SHA-256 over the calling principal (API key ID / service account). Never the raw key or user email. Use HMAC-SHA-256 with a customer key instead of bare SHA-256 if principals are low-entropy.",
+      "$ref": "#/$defs/sha256Prefixed"
+    },
+    "request_id": {
+      "description": "Opaque per-request correlation ID returned to the caller (e.g. X-Request-Id).",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+    },
+    "upstream_provider": {
+      "enum": ["openai", "anthropic", "google", "azure_openai", "aws_bedrock", "custom"]
+    },
+    "upstream_model": {
+      "description": "Provider model identifier as configured by the customer (e.g. model name or deployment ID).",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$"
+    },
+    "policy_id": {
+      "description": "Policy profile applied, e.g. hipaa-strict, enterprise-general, shadow-onboarding.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "policy_version_hash": {
+      "description": "'sha256:' + hex digest of the canonical policy file in force for this request (proves which rules ran).",
+      "$ref": "#/$defs/sha256Prefixed"
+    },
+    "action_taken": {
+      "enum": ["ALLOWED", "REDACTED_AND_FORWARDED", "BLOCKED", "SHADOW_LOGGED", "FAILED_CLOSED"]
+    },
+    "redaction_summary": { "$ref": "#/$defs/redactionSummary" },
+    "compression_summary": { "$ref": "#/$defs/compressionSummary" },
+    "payload_digests": { "$ref": "#/$defs/payloadDigests" },
+    "latency_ms": { "$ref": "#/$defs/latency" },
+    "http_status": {
+      "description": "HTTP status returned by the gateway to the caller. FAILED_CLOSED entries carry 503.",
+      "type": "integer",
+      "minimum": 100,
+      "maximum": 599
+    },
+    "prev_hash": {
+      "description": "entry_hash of the previous line. First line of the first segment is the literal \"GENESIS\"; first line of a rotated segment is the last entry_hash of the previous segment.",
+      "oneOf": [
+        { "const": "GENESIS" },
+        { "$ref": "#/$defs/sha256Prefixed" }
+      ]
+    },
+    "entry_hash": {
+      "description": "'sha256:' + hex(SHA-256(canonical JSON of this entry with entry_hash and hmac_sig removed)). See gateway-audit-verify-spec.md.",
+      "$ref": "#/$defs/sha256Prefixed"
+    },
+    "hmac_sig": {
+      "description": "Optional. 'hmac-sha256:' + hex(HMAC-SHA-256(AUDIT_SIGNING_KEY, canonical JSON with entry_hash and hmac_sig removed)). Present when customer configures AUDIT_SIGNING_KEY.",
+      "type": "string",
+      "pattern": "^hmac-sha256:[0-9a-f]{64}$"
+    }
+  },
+  "$defs": {
+    "sha256Prefixed": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "count": { "type": "integer", "minimum": 0 },
+    "ms": { "type": "number", "minimum": 0 },
+    "entityType": {
+      "description": "Closed list of v0.1 entity types (matches redaction-policy-defaults.yaml). Closed keys prevent raw values being written as map keys.",
+      "enum": [
+        "SSN", "EIN", "ITIN", "US_PASSPORT", "DRIVERS_LICENSE",
+        "CREDIT_CARD_PAN", "BANK_ROUTING", "BANK_ACCOUNT", "IBAN",
+        "AWS_ACCESS_KEY", "API_SECRET_TOKEN", "PEM_PRIVATE_KEY", "JWT_TOKEN",
+        "AUTH_HEADER", "DB_CONN_STRING", "URL_WITH_CREDS",
+        "EMAIL", "PHONE", "IPV4", "IPV6", "MAC_ADDRESS",
+        "NPI", "DEA", "MBI", "MRN", "ICD10_CODE", "CPT_CODE",
+        "EXACT_LITERAL",
+        "PERSON", "DOB", "AGE_OVER_89", "CLINICAL_DATE", "STREET_ADDRESS", "ZIP_CODE", "FACILITY"
+      ]
+    },
+    "redactionSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "total_entities_detected", "by_type", "by_tier",
+        "irreversible_count", "reversible_count", "rehydrated_in_response_count"
+      ],
+      "properties": {
+        "total_entities_detected": { "$ref": "#/$defs/count" },
+        "by_type": {
+          "description": "Entity type -> detection count. Keys restricted to the closed entityType enum.",
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/entityType" },
+          "additionalProperties": { "$ref": "#/$defs/count" }
+        },
+        "by_tier": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["deterministic", "ner", "exact_literal"],
+          "properties": {
+            "deterministic": { "$ref": "#/$defs/count" },
+            "ner": { "$ref": "#/$defs/count" },
+            "exact_literal": { "$ref": "#/$defs/count" }
+          }
+        },
+        "irreversible_count": { "$ref": "#/$defs/count" },
+        "reversible_count": { "$ref": "#/$defs/count" },
+        "rehydrated_in_response_count": {
+          "description": "Number of reversible placeholders restored in the response.",
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "compressionSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "tokens_in_raw", "tokens_in_compressed", "reduction_pct"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "tokens_in_raw": {
+          "description": "Token count of the REDACTED prompt before compression (never of raw PHI text sent anywhere).",
+          "$ref": "#/$defs/count"
+        },
+        "tokens_in_compressed": { "$ref": "#/$defs/count" },
+        "reduction_pct": { "type": "number", "minimum": 0, "maximum": 100 }
+      }
+    },
+    "payloadDigests": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sanitized_prompt_sha256"],
+      "properties": {
+        "sanitized_prompt_sha256": {
+          "description": "'sha256:' + hex digest of the exact sanitized (redacted + compressed) prompt bytes forwarded upstream. Lets an auditor prove what left the VPC boundary without storing it.",
+          "$ref": "#/$defs/sha256Prefixed"
+        },
+        "raw_prompt_sha256": {
+          "description": "OPTIONAL and DISABLED BY DEFAULT in the hipaa-strict profile (audit.raw_prompt_digest: false in redaction-policy-defaults.yaml). An unsalted digest of a raw prompt is brute-forceable for low-entropy PHI (e.g. SSNs, DOBs), so when enabled it MUST be HMAC-SHA-256 keyed with a customer-held key and the value still carries the 'sha256:' prefix format. Never store the raw prompt itself.",
+          "$ref": "#/$defs/sha256Prefixed"
+        }
+      }
+    },
+    "latency": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["redact", "compress", "upstream", "rehydrate", "total"],
+      "properties": {
+        "redact": { "$ref": "#/$defs/ms" },
+        "compress": { "$ref": "#/$defs/ms" },
+        "upstream": { "$ref": "#/$defs/ms" },
+        "rehydrate": { "$ref": "#/$defs/ms" },
+        "total": { "$ref": "#/$defs/ms" }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "action_taken": { "const": "FAILED_CLOSED" } }, "required": ["action_taken"] },
+      "then": { "properties": { "http_status": { "const": 503 } } }
+    }
+  ]
+}

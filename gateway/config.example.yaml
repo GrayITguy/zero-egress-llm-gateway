@@ -1,0 +1,40 @@
+# Compliance-First AI Gateway v0.1 Configuration
+# Zero persistence, zero telemetry, RAM-only ephemeral vault by default.
+
+listen_addr: ":8080"
+
+# Upstream provider base URLs (overridable via OPENAI_UPSTREAM_URL / ANTHROPIC_UPSTREAM_URL)
+openai_upstream_url: "https://api.openai.com"
+anthropic_upstream_url: "https://api.anthropic.com"
+
+# Timeouts & memory bounds
+upstream_timeout: 5m
+redaction_timeout: 250ms   # Fail-closed HTTP 503 if exceeded
+max_body_bytes: 16777216   # 16 MiB
+
+# Configurable reversible placeholder format: angle | bracket | section
+#   angle:   <P:a7f3>
+#   bracket: [[PII_EMAIL_A7F3]]
+#   section: §Pa7f3
+placeholder_format: "angle"
+
+# Opt-in session mode (only active when X-Gateway-Session-Id header is sent).
+# Strictly clamped to [15m, 60m]; explicitly zeroed in RAM on eviction/expiry/shutdown.
+session_ttl: 30m
+max_sessions: 1000
+max_entries_per_session: 10000
+
+# Structured JSON stdout log level (debug | info | warn | error)
+# Logs metadata ONLY — never prompts, responses, auth headers, or PII.
+log_level: "info"
+
+# Optional per-tenant exact-literal Aho-Corasick dictionaries (REDACT_REVERSIBLE)
+tenant_dictionaries:
+  default:
+    case_insensitive: true
+    literals: []
+  # acme-health:
+  #   case_insensitive: true
+  #   literals:
+  #     - "Project Nighthawk"
+  #     - "Internal-Matter-88412"
