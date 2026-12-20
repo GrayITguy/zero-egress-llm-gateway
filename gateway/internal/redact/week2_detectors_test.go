@@ -21,7 +21,7 @@ func TestWeek2StreetAddressAndZIPCodeRecall(t *testing.T) {
 	input := strings.Join([]string{
 		"Address: 8029 Pine Way, Columbus, OH 43286",
 		"Clinic: 1733 Franklin Ln, Nashville, 37282",
-		"Apt: 450 N Peachtree St. Apt 4B, Atlanta, GA 30308-1234",
+		"Apt: 450 N Peachtree St. Apt 4B, Denver, CO 30308-1234",
 		"Postal code: 94107",
 		"Embedded JSON: {\"zip_code\": \"10001\"}",
 		"Short post-addr: 221B Baker St, 90210",
@@ -183,5 +183,117 @@ func TestWeek2ZeroFalsePositivesOnClinicalCodesAndStaticPrefixes(t *testing.T) {
 	}
 	if res.Text != input {
 		t.Errorf("input modified unexpectedly:\nwant: %q\ngot:  %q", input, res.Text)
+	}
+}
+
+func TestCSAFollowupDriversLicenseFormats(t *testing.T) {
+	p := NewPipeline(250*time.Millisecond, nil, nil)
+	v, err := vault.NewEphemeral(config.FormatSectionSeq, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	input := "DL# S123-4567-8901; Driver license no. A123456789012; driver's licence AB1234567890"
+	res, err := p.Redact(context.Background(), "default", input, v)
+	if err != nil {
+		t.Fatalf("Redact failed: %v", err)
+	}
+	for _, secret := range []string{"S123-4567-8901", "4567-8901", "A123456789012", "AB1234567890"} {
+		if strings.Contains(res.Text, secret) {
+			t.Errorf("expected DRIVERS_LICENSE %q to be redacted, got %q", secret, res.Text)
+		}
+	}
+	if res.ByType["DRIVERS_LICENSE"] != 3 {
+		t.Errorf("expected 3 DRIVERS_LICENSE detections, got %d (byType=%v) out=%q", res.ByType["DRIVERS_LICENSE"], res.ByType, res.Text)
+	}
+	if res.ReversibleCount != 0 {
+		t.Errorf("DRIVERS_LICENSE must be REDACT_IRREVERSIBLE and never enter the reversible vault, got %d reversible", res.ReversibleCount)
+	}
+	if strings.Contains(res.Text, "§P") {
+		t.Errorf("unexpected reversible placeholder in %q", res.Text)
+	}
+}
+
+func TestCSAFollowupGroupedBankAccount(t *testing.T) {
+	p := NewPipeline(250*time.Millisecond, nil, nil)
+	v, err := vault.NewEphemeral(config.FormatSectionSeq, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	input := "Account #: 1234-5678-9012\nchecking account 1234 5678 9012\nBank acct 0012-3456-7890-1234"
+	res, err := p.Redact(context.Background(), "default", input, v)
+	if err != nil {
+		t.Fatalf("Redact failed: %v", err)
+	}
+	for _, secret := range []string{"1234-5678-9012", "1234 5678 9012", "0012-3456-7890-1234", "5678"} {
+		if strings.Contains(res.Text, secret) {
+			t.Errorf("expected grouped BANK_ACCOUNT %q to be redacted, got %q", secret, res.Text)
+		}
+	}
+	if res.ByType["BANK_ACCOUNT"] != 3 {
+		t.Errorf("expected 3 BANK_ACCOUNT detections, got %d (byType=%v) out=%q", res.ByType["BANK_ACCOUNT"], res.ByType, res.Text)
+	}
+	if res.ReversibleCount != 0 {
+		t.Errorf("BANK_ACCOUNT must be irreversible, got %d reversible", res.ReversibleCount)
+	}
+
+	// Out-of-range digit counts and non-account context must not be redacted as BANK_ACCOUNT.
+	for _, safe := range []string{"Account #: 1234-5", "account status 12-34", "order 1234-5678-9012"} {
+		r2, err := p.Redact(context.Background(), "default", safe, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r2.ByType["BANK_ACCOUNT"] != 0 {
+			t.Errorf("unexpected BANK_ACCOUNT detection in %q -> %q (%v)", safe, r2.Text, r2.ByType)
+		}
+	}
+}
+
+func TestCSAFollowupLowercaseStreetAndPOBox(t *testing.T) {
+	p := NewPipeline(250*time.Millisecond, nil, nil)
+	v, err := vault.NewEphemeral(config.FormatSectionSeq, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	input := "lives at 123 main street, mailing: PO Box 1234, alt P.O. Box 567 and p.o. box 89; unit 450 oak ave apt 2b"
+	res, err := p.Redact(context.Background(), "default", input, v)
+	if err != nil {
+		t.Fatalf("Redact failed: %v", err)
+	}
+	for _, secret := range []string{"123 main street", "PO Box 1234", "P.O. Box 567", "p.o. box 89", "450 oak ave apt 2b"} {
+		if strings.Contains(res.Text, secret) {
+			t.Errorf("expected STREET_ADDRESS %q to be redacted, got %q", secret, res.Text)
+		}
+	}
+	if res.ByType["STREET_ADDRESS"] != 5 {
+		t.Errorf("expected 5 STREET_ADDRESS detections, got %d (byType=%v) out=%q", res.ByType["STREET_ADDRESS"], res.ByType, res.Text)
+	}
+}
+
+func TestCSAFollowupClinicalAndStaticPrefixFalsePositives(t *testing.T) {
+	p := NewPipeline(250*time.Millisecond, nil, nil)
+	v, err := vault.NewEphemeral(config.FormatSectionSeq, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	for _, input := range []string{
+		"You are a clinical coding assistant. Return JSON only. Diagnoses ICD-10 E11.9, Z00.00, I10, J45.909; procedures CPT 99213, 99214, 00100, 99285.",
+		"system: respond with 2 main points and list 3 key steps; po box is not present, pobox 12 either; license agreement 2024 applies.",
+		"Patient seen at 14:30:00; phone on file; CPT 99213 billed for E11.9.",
+	} {
+		res, err := p.Redact(context.Background(), "default", input, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Text != input || res.TotalRedacted != 0 {
+			t.Errorf("false positive on %q -> %q (byType=%v)", input, res.Text, res.ByType)
+		}
 	}
 }

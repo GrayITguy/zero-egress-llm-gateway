@@ -43,7 +43,7 @@ const (
 		"Pkwy|Parkway|Ter|Terrace|Pl|Place|Cir|Circle|Trl|Trail|Hwy|Highway|Sq|Square|" +
 		"Loop|Pass|Path|Pike|Run|Walk|Xing|Crossing)(?:\\.|\\b)"
 	streetPreDirExpr = "(?:(?:N|S|E|W|NE|NW|SE|SW|North|South|East|West)\\.?\\s+)?"
-	streetWordExpr   = "(?:[A-Z][a-zA-Z'\\-]{1,20}|\\d{1,3}(?:st|nd|rd|th))"
+	streetWordExpr   = "(?:[A-Za-z][a-zA-Z'\\-]{1,20}|\\d{1,3}(?:st|nd|rd|th))"
 	streetUnitExpr   = "(?:,?\\s+(?:Apt|Apartment|Ste|Suite|Unit|Bldg|Building|Fl|Floor|Rm|Room|#)\\.?\\s*[A-Za-z0-9\\-]{1,8})?"
 
 	// All 50 US states + DC + PR for context-guarded State + ZIP detection.
@@ -72,9 +72,9 @@ var (
 	reIBANCand       = regexp.MustCompile("\\b[A-Z]{2}\\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,4})?\\b")
 	reABARouting     = regexp.MustCompile("(?i)\\b(?:routing|aba|rtn)(?:\\s+(?:number|no\\.?|num|#))?[\\s:#-]*(\\d{9})\\b")
 	rePostABAAcct    = regexp.MustCompile("^[\\s,/|;-]+(\\d{6,17})\\b")
-	reBankAccount    = regexp.MustCompile("(?i)\\b(?:(?:bank|checking|savings)\\s+(?:acct|account|a/c)\\.?|(?:bank|checking|savings)|(?:acct|account|a/c)\\.?)(?:\\s*(?:no\\.?|num(?:ber)?|#))?[\\s:#=-]*(\\d{6,17})\\b")
+	reBankAccount    = regexp.MustCompile("(?i)\\b(?:(?:bank|checking|savings)\\s+(?:acct|account|a/c)\\.?|(?:bank|checking|savings)|(?:acct|account|a/c)\\.?)(?:\\s*(?:no\\.?|num(?:ber)?|#))?[\\s:#=-]*(\\d{1,17}(?:[ -]\\d{1,17})*)")
 	reUSPassport     = regexp.MustCompile("(?i)\\bpassport(?:\\s+(?:number|no\\.?|num|#))?[\\s:#-]*([A-Z0-9]{6,12})\\b")
-	reDriversLicense = regexp.MustCompile("(?i:\\b(?:driver'?s?\\s*licen[sc]e(?:\\s*(?:no\\.?|num(?:ber)?|id|#))?|DLN|DL(?:\\s*(?:no\\.?|num(?:ber)?|#))?|licen[sc]e\\s*(?:no\\.?|num(?:ber)?|#))\\s*[:#=-]?\\s*)([A-Za-z]\\d{3}-\\d{3}-\\d{2}-\\d{3}-\\d|[A-Za-z]{1,2}-?\\d{5,9}|\\d{7,9})\\b")
+	reDriversLicense = regexp.MustCompile("(?i:\\b(?:driver'?s?\\s*licen[sc]e(?:\\s*(?:no\\.?|num(?:ber)?|id|#))?|DLN|DL(?:\\s*(?:no\\.?|num(?:ber)?|#))?|licen[sc]e\\s*(?:no\\.?|num(?:ber)?|#))\\s*[:#=-]?\\s*)([A-Za-z]\\d{3}-\\d{3}-\\d{2}-\\d{3}-\\d|[A-Za-z]{1,2}\\d{1,4}(?:-\\d{2,4}){1,4}|[A-Za-z]{1,2}-?\\d{5,12}|\\d{7,12})\\b")
 
 	// Healthcare & checksummed identifiers (policy action: REDACT_REVERSIBLE)
 	reNPI = regexp.MustCompile("\\b([12]\\d{9})\\b")
@@ -88,7 +88,8 @@ var (
 	rePhoneUS       = regexp.MustCompile("(?:^|[\\s:,;\"'\\[]|\\b)((?:\\+?1[-.\\s])?(?:\\(\\d{3}\\)[-.\\s]?\\d{3}[-.\\s]\\d{4}|\\d{3}[-.\\s]\\d{3}[-.\\s]\\d{4}))\\b")
 	reIPv4          = regexp.MustCompile("\\b(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\b")
 	reIPv6Cand      = regexp.MustCompile("(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}(?:\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3})?")
-	reStreetAddress = regexp.MustCompile("\\d{1,6}[A-Za-z]?\\s+" + streetPreDirExpr + streetWordExpr + "(?:\\s+" + streetWordExpr + "){0,3}\\s+" + streetSuffixExpr + streetUnitExpr)
+	reStreetAddress = regexp.MustCompile("(?i:\\d{1,6}[A-Za-z]?\\s+" + streetPreDirExpr + streetWordExpr + "(?:\\s+" + streetWordExpr + "){0,3}\\s+" + streetSuffixExpr + streetUnitExpr + ")")
+	rePOBox         = regexp.MustCompile("(?i)\\bP\\.?\\s?O\\.?\\s+Box\\s+\\d{1,6}\\b")
 	rePostAddrZIP   = regexp.MustCompile("^(?:,\\s*(?:[A-Z][a-zA-Z.\\- ]{1,28},?\\s*)?)(\\d{5}(?:-\\d{4})?)")
 	reZIPPlus4      = regexp.MustCompile("\\b(\\d{5}-\\d{4})\\b")
 	reZIPLabel      = regexp.MustCompile("(?i)\\b(?:zip|postal)\\s*(?:code)?\\s*[:#-]?\\s*(\\d{5}(?:-\\d{4})?)\\b")
@@ -201,14 +202,28 @@ func extractIrreversible(text string) []Span {
 		}
 	}
 
-	// Context-gated Bank Account number (6-17 digits)
+	// Context-gated Bank Account number (6-17 digits total; supports hyphen/space-grouped formats)
 	for _, m := range reBankAccount.FindAllStringSubmatchIndex(text, -1) {
-		if m[2] >= 0 {
-			spans = append(spans, Span{
-				Start: m[2], End: m[3], EntityType: "BANK_ACCOUNT",
-				Mode: ModeIrreversible, Priority: PriorityIrreversible, Tier: "deterministic",
-			})
+		if m[2] < 0 {
+			continue
 		}
+		s, e := m[2], m[3]
+		if e < len(text) && (text[e] == '-' || text[e] == ' ') && e+1 < len(text) && text[e+1] >= '0' && text[e+1] <= '9' {
+			continue
+		}
+		digits := 0
+		for i := s; i < e; i++ {
+			if text[i] >= '0' && text[i] <= '9' {
+				digits++
+			}
+		}
+		if digits < 6 || digits > 17 {
+			continue
+		}
+		spans = append(spans, Span{
+			Start: s, End: e, EntityType: "BANK_ACCOUNT",
+			Mode: ModeIrreversible, Priority: PriorityIrreversible, Tier: "deterministic",
+		})
 	}
 
 	// US Passport (contextual + requires at least 1 digit to avoid matching plain words)
@@ -334,9 +349,12 @@ func extractReversible(text string, tenantAC *AhoCorasick) []Span {
 		}
 	}
 
-	// US Street Address (USPS suffix + optional unit grammar, ported from eval Tier 1)
+	// US Street Address (USPS suffix + optional unit grammar, ported from eval Tier 1; case-insensitive)
+	// and PO Box / P.O. Box addresses.
 	var addrSpans []Span
-	for _, loc := range reStreetAddress.FindAllStringIndex(text, -1) {
+	streetLocs := reStreetAddress.FindAllStringIndex(text, -1)
+	streetLocs = append(streetLocs, rePOBox.FindAllStringIndex(text, -1)...)
+	for _, loc := range streetLocs {
 		s, e := loc[0], loc[1]
 		if s > 0 && isASCIIWordOrCurrencyPrefix(text[s-1]) {
 			continue

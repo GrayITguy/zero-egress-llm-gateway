@@ -48,7 +48,8 @@ case "$MODE" in
       echo "ERROR: release signing requires an immutable @sha256:<digest> image reference, got '$IMAGE_REF'" >&2
       exit 1
     fi
-    cosign sign --yes --key "$COSIGN_PRIVATE_KEY" "$IMAGE_REF"
+    # --tlog-upload=false: never publish private/stealth build signatures to the public Rekor transparency log.
+    cosign sign --yes --tlog-upload=false --key "$COSIGN_PRIVATE_KEY" "$IMAGE_REF"
     cosign verify --key "$COSIGN_PUBLIC_KEY" "$IMAGE_REF"
     echo "Signed and verified $IMAGE_REF with Cosign."
     ;;
