@@ -12,13 +12,15 @@ const maxHoldbackBytes = 64
 type LookupFunc func(placeholder string) ([]byte, bool)
 
 // ReInjector is a streaming holdback state machine that restores reversible
-// placeholders and unescapes anti-spoofing markers across arbitrary byte boundaries
-// (including 1-byte chunks), with optional JSON string escaping for tool arguments.
+// 8-hex (32-bit) placeholders and unescapes anti-spoofing markers across ALL
+// placeholder syntaxes and arbitrary byte boundaries (including 1-byte chunks),
+// with optional JSON string escaping for tool arguments.
 type ReInjector struct {
-	format     config.PlaceholderFormat
-	lookup     LookupFunc
-	jsonEscape bool
-	buf        []byte
+	format          config.PlaceholderFormat
+	lookup          LookupFunc
+	jsonEscape      bool
+	buf             []byte
+	rehydratedCount int
 }
 
 // NewReInjector constructs a holdback re-injector for a single logical output stream/block.
@@ -28,6 +30,11 @@ func NewReInjector(format config.PlaceholderFormat, lookup LookupFunc, jsonEscap
 		lookup:     lookup,
 		jsonEscape: jsonEscape,
 	}
+}
+
+// RehydratedCount returns the number of placeholders restored by this re-injector.
+func (r *ReInjector) RehydratedCount() int {
+	return r.rehydratedCount
 }
 
 // Feed ingests the next delta chunk and returns all bytes safe to emit immediately.
@@ -41,10 +48,8 @@ func (r *ReInjector) Feed(chunk string) string {
 	var out bytes.Buffer
 	out.Grow(len(r.buf))
 
-	firstByte := r.openerFirstByte()
-
 	for len(r.buf) > 0 {
-		idx := bytes.IndexByte(r.buf, firstByte)
+		idx := indexNextOpener(r.buf)
 		if idx == -1 {
 			out.Write(r.buf)
 			r.buf = r.buf[:0]
@@ -55,19 +60,21 @@ func (r *ReInjector) Feed(chunk string) string {
 			r.buf = r.buf[idx:]
 		}
 
-		// r.buf[0] == firstByte. Check spoof escape first, then placeholder.
-		spStatus, spLen, spUnescaped := r.matchSpoof(r.buf)
+		// Check all spoof escape syntaxes first.
+		spStatus, spLen, spUnescaped := matchAnySpoof(r.buf)
 		if spStatus == matchComplete {
 			out.Write(spUnescaped)
 			r.buf = r.buf[spLen:]
 			continue
 		}
 
+		// Check active placeholder syntax.
 		phStatus, phLen := r.matchPlaceholder(r.buf)
 		if phStatus == matchComplete {
 			tok := string(r.buf[:phLen])
 			if r.lookup != nil {
 				if plain, ok := r.lookup(tok); ok {
+					r.rehydratedCount++
 					if r.jsonEscape {
 						out.WriteString(EscapeJSONStringContent(plain))
 					} else {
@@ -84,12 +91,10 @@ func (r *ReInjector) Feed(chunk string) string {
 			continue
 		}
 
-		// If either could still complete with more bytes and we haven't exceeded max holdback, wait.
 		if (spStatus == matchPrefix || phStatus == matchPrefix) && len(r.buf) < maxHoldbackBytes {
 			break
 		}
 
-		// Neither matches nor can match: emit 1 byte and advance to prevent stalls or dropped bytes.
 		out.WriteByte(r.buf[0])
 		r.buf = r.buf[1:]
 	}
@@ -116,35 +121,44 @@ const (
 	matchComplete
 )
 
-func (r *ReInjector) openerFirstByte() byte {
-	switch r.format {
-	case config.FormatBracket:
-		return '['
-	case config.FormatSection:
-		return 0xC2 // First UTF-8 byte of '§' (U+00A7 = 0xC2 0xA7)
-	case config.FormatAngle:
-		fallthrough
-	default:
-		return '<'
+func indexNextOpener(b []byte) int {
+	for i, c := range b {
+		if c == '<' || c == '[' || c == 0xC2 {
+			return i
+		}
 	}
+	return -1
 }
 
-func (r *ReInjector) matchSpoof(b []byte) (matchStatus, int, []byte) {
-	var lead, tail []byte
-	switch r.format {
-	case config.FormatBracket:
-		lead = []byte("[[")
-		tail = []byte("PII_")
-	case config.FormatSection:
-		lead = []byte{0xC2, 0xA7} // §
-		tail = []byte("P")
-	case config.FormatAngle:
-		fallthrough
-	default:
-		lead = []byte("<")
-		tail = []byte("P:")
-	}
+type spoofSpec struct {
+	lead  []byte
+	tails [][]byte
+}
 
+var allSpoofSpecs = []spoofSpec{
+	{lead: []byte("<"), tails: [][]byte{[]byte("P:")}},
+	{lead: []byte("[["), tails: [][]byte{[]byte("PII_"), []byte("PII:")}},
+	{lead: []byte{0xC2, 0xA7}, tails: [][]byte{[]byte("P")}},
+}
+
+func matchAnySpoof(b []byte) (matchStatus, int, []byte) {
+	anyPrefix := false
+	for _, spec := range allSpoofSpecs {
+		st, n, unesc := matchOneSpoof(b, spec.lead, spec.tails)
+		if st == matchComplete {
+			return matchComplete, n, unesc
+		}
+		if st == matchPrefix {
+			anyPrefix = true
+		}
+	}
+	if anyPrefix {
+		return matchPrefix, 0, nil
+	}
+	return matchNone, 0, nil
+}
+
+func matchOneSpoof(b, lead []byte, tails [][]byte) (matchStatus, int, []byte) {
 	if len(b) < len(lead) {
 		if bytes.HasPrefix(lead, b) {
 			return matchPrefix, 0, nil
@@ -155,41 +169,42 @@ func (r *ReInjector) matchSpoof(b []byte) (matchStatus, int, []byte) {
 		return matchNone, 0, nil
 	}
 
-	pos := len(lead)
-	if pos >= len(b) {
+	i := len(lead)
+	tildes := 0
+	for i < len(b) && b[i] == '~' {
+		tildes++
+		i++
+	}
+	if i == len(b) {
 		return matchPrefix, 0, nil
 	}
-	if b[pos] != '~' {
+	if tildes == 0 {
 		return matchNone, 0, nil
 	}
-	tildeStart := pos
-	for pos < len(b) && b[pos] == '~' {
-		pos++
-	}
-	tildeCount := pos - tildeStart
-	if pos >= len(b) {
-		return matchPrefix, 0, nil
-	}
 
-	rem := b[pos:]
-	if len(rem) < len(tail) {
-		if bytes.HasPrefix(tail, rem) {
-			return matchPrefix, 0, nil
+	rem := b[i:]
+	anyPrefix := false
+	for _, tail := range tails {
+		if len(rem) < len(tail) {
+			if bytes.HasPrefix(tail, rem) {
+				anyPrefix = true
+			}
+			continue
 		}
-		return matchNone, 0, nil
+		if bytes.Equal(rem[:len(tail)], tail) {
+			unesc := make([]byte, 0, len(lead)+tildes-1+len(tail))
+			unesc = append(unesc, lead...)
+			for k := 0; k < tildes-1; k++ {
+				unesc = append(unesc, '~')
+			}
+			unesc = append(unesc, tail...)
+			return matchComplete, i + len(tail), unesc
+		}
 	}
-	if !bytes.Equal(rem[:len(tail)], tail) {
-		return matchNone, 0, nil
+	if anyPrefix {
+		return matchPrefix, 0, nil
 	}
-
-	totalLen := pos + len(tail)
-	unescaped := make([]byte, 0, totalLen-1)
-	unescaped = append(unescaped, lead...)
-	for i := 0; i < tildeCount-1; i++ {
-		unescaped = append(unescaped, '~')
-	}
-	unescaped = append(unescaped, tail...)
-	return matchComplete, totalLen, unescaped
+	return matchNone, 0, nil
 }
 
 func (r *ReInjector) matchPlaceholder(b []byte) (matchStatus, int) {
@@ -205,6 +220,7 @@ func (r *ReInjector) matchPlaceholder(b []byte) (matchStatus, int) {
 	}
 }
 
+// <P:[0-9a-f]{8}> (12 bytes)
 func matchAnglePlaceholder(b []byte) (matchStatus, int) {
 	prefix := []byte("<P:")
 	if len(b) < len(prefix) {
@@ -213,10 +229,10 @@ func matchAnglePlaceholder(b []byte) (matchStatus, int) {
 		}
 		return matchNone, 0
 	}
-	if !bytes.Equal(b[:3], prefix) {
+	if !bytes.Equal(b[:len(prefix)], prefix) {
 		return matchNone, 0
 	}
-	for i := 3; i < 7; i++ {
+	for i := 3; i < 11; i++ {
 		if i >= len(b) {
 			return matchPrefix, 0
 		}
@@ -224,15 +240,16 @@ func matchAnglePlaceholder(b []byte) (matchStatus, int) {
 			return matchNone, 0
 		}
 	}
-	if len(b) < 8 {
+	if len(b) < 12 {
 		return matchPrefix, 0
 	}
-	if b[7] != '>' {
+	if b[11] != '>' {
 		return matchNone, 0
 	}
-	return matchComplete, 8
+	return matchComplete, 12
 }
 
+// §P[0-9a-f]{8} (11 bytes: 2 bytes for § + 1 byte for P + 8 hex bytes)
 func matchSectionPlaceholder(b []byte) (matchStatus, int) {
 	prefix := []byte{0xC2, 0xA7, 'P'}
 	if len(b) < len(prefix) {
@@ -241,10 +258,10 @@ func matchSectionPlaceholder(b []byte) (matchStatus, int) {
 		}
 		return matchNone, 0
 	}
-	if !bytes.Equal(b[:3], prefix) {
+	if !bytes.Equal(b[:len(prefix)], prefix) {
 		return matchNone, 0
 	}
-	for i := 3; i < 7; i++ {
+	for i := 3; i < 11; i++ {
 		if i >= len(b) {
 			return matchPrefix, 0
 		}
@@ -252,9 +269,10 @@ func matchSectionPlaceholder(b []byte) (matchStatus, int) {
 			return matchNone, 0
 		}
 	}
-	return matchComplete, 7
+	return matchComplete, 11
 }
 
+// [[PII_[A-Z0-9_]+_[0-9A-F]{8}]]
 func matchBracketPlaceholder(b []byte) (matchStatus, int) {
 	prefix := []byte("[[PII_")
 	if len(b) < len(prefix) {
@@ -278,10 +296,10 @@ func matchBracketPlaceholder(b []byte) (matchStatus, int) {
 				return matchNone, 0
 			}
 			body := b[len(prefix):i]
-			if len(body) < 6 {
+			if len(body) < 10 { // at least 1 char entity + '_' + 8 hex
 				return matchNone, 0
 			}
-			sepIdx := len(body) - 5
+			sepIdx := len(body) - 9
 			if body[sepIdx] != '_' {
 				return matchNone, 0
 			}
@@ -348,4 +366,12 @@ func (s *StreamReInjector) FlushAll() map[string]string {
 		}
 	}
 	return out
+}
+
+func (s *StreamReInjector) TotalRehydrated() int {
+	total := 0
+	for _, ri := range s.blocks {
+		total += ri.RehydratedCount()
+	}
+	return total
 }

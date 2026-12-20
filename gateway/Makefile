@@ -1,13 +1,19 @@
 GO ?= $(shell if [ -x "$$HOME/.local/go/bin/go" ]; then echo "$$HOME/.local/go/bin/go"; else echo "go"; fi)
 BINARY := bin/gateway
+VERIFIER := bin/gateway-audit-verify
 
-.PHONY: build test fuzz cve-check docker-build clean
+.PHONY: build build-onnx test fuzz cve-check docker-build clean
 
 build:
-	CGO_ENABLED=0 GOOS=linux $(GO) build -trimpath -ldflags="-s -w" -o $(BINARY) ./cmd/gateway
+	mkdir -p bin
+	CGO_ENABLED=0 GOOS=linux $(GO) build -trimpath -ldflags="-s -w -buildid=" -o $(BINARY) ./cmd/gateway
+	CGO_ENABLED=0 GOOS=linux $(GO) build -trimpath -ldflags="-s -w -buildid=" -o $(VERIFIER) ./cmd/gateway-audit-verify
+
+build-onnx:
+	CGO_ENABLED=0 GOOS=linux $(GO) build -tags onnx -trimpath -ldflags="-s -w -buildid=" ./...
 
 test:
-	$(GO) test -race -v ./...
+	$(GO) test -race -count=1 -v ./...
 
 fuzz:
 	$(GO) test -fuzz=FuzzSSEReInjector -fuzztime=10s ./internal/sse/...

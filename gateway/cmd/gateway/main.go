@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"flag"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -11,8 +12,10 @@ import (
 	"syscall"
 	"time"
 
+	"compliance-gateway/gateway/internal/audit"
 	"compliance-gateway/gateway/internal/config"
 	"compliance-gateway/gateway/internal/metrics"
+	"compliance-gateway/gateway/internal/policy"
 	"compliance-gateway/gateway/internal/proxy"
 	"compliance-gateway/gateway/internal/redact"
 	"compliance-gateway/gateway/internal/vault"
@@ -24,13 +27,49 @@ func main() {
 
 	cfg, err := config.Load(*configPath)
 	if err != nil {
-		slog.New(slog.NewJSONHandler(os.Stdout, nil)).Error("config_load_failed", slog.String("error", err.Error()))
+		slog.New(slog.NewJSONHandler(os.Stderr, nil)).Error("config_load_failed", slog.String("error", err.Error()))
 		os.Exit(1)
 	}
 
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{
 		Level: parseLogLevel(cfg.LogLevel),
 	}))
+
+	activePolicy, err := policy.LoadFile(cfg.PolicyFile, cfg.PolicyProfile)
+	if err != nil {
+		logger.Error("policy_load_failed", slog.String("error", err.Error()))
+		os.Exit(1)
+	}
+	if activePolicy.Warning != "" {
+		logger.Warn("policy_startup_warning", slog.String("profile", activePolicy.ProfileID), slog.String("warning", activePolicy.Warning))
+	}
+
+	var auditWriter io.Writer = os.Stdout
+	var auditFile *os.File
+	if cfg.AuditLogPath != "" && cfg.AuditLogPath != "-" {
+		f, err := os.OpenFile(cfg.AuditLogPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			logger.Error("audit_log_open_failed", slog.String("error", err.Error()))
+			os.Exit(1)
+		}
+		auditFile = f
+		auditWriter = f
+	}
+	if auditFile != nil {
+		defer auditFile.Close()
+	}
+
+	var hmacKey []byte
+	if cfg.AuditSigningKeyEnv != "" {
+		if raw := os.Getenv(cfg.AuditSigningKeyEnv); raw != "" {
+			hmacKey = []byte(raw)
+		}
+	}
+	auditLogger, err := audit.NewLogger(auditWriter, hmacKey, cfg.AuditRequired)
+	if err != nil {
+		logger.Error("audit_logger_init_failed", slog.String("error", err.Error()))
+		os.Exit(1)
+	}
 
 	reg := metrics.New()
 	sessions := vault.NewSessionManager(
@@ -48,8 +87,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	pipeline := redact.NewPipeline(cfg.RedactionTimeout, cfg.TenantDictionaries, ner)
-	gw := proxy.New(cfg, pipeline, sessions, reg, logger)
+	pipeline := redact.NewPipelineWithPolicy(cfg.RedactionTimeout, cfg.TenantDictionaries, ner, activePolicy)
+	gw := proxy.NewWithAudit(cfg, pipeline, sessions, reg, logger, auditLogger)
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -58,10 +97,22 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	errCh := make(chan error, 1)
+	var adminSrv *http.Server
+	if cfg.AdminListenAddr != "" {
+		adminSrv = &http.Server{
+			Addr:              cfg.AdminListenAddr,
+			Handler:           gw.AdminHandler(),
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
+	}
+
+	errCh := make(chan error, 2)
 	go func() {
 		logger.Info("gateway_starting",
 			slog.String("listen_addr", cfg.ListenAddr),
+			slog.String("admin_listen_addr", cfg.AdminListenAddr),
+			slog.String("policy_profile", activePolicy.ProfileID),
 			slog.String("placeholder_format", string(cfg.PlaceholderFormat)),
 			slog.Duration("session_ttl", cfg.SessionTTL),
 			slog.Duration("redaction_timeout", cfg.RedactionTimeout),
@@ -70,6 +121,14 @@ func main() {
 			errCh <- err
 		}
 	}()
+
+	if adminSrv != nil {
+		go func() {
+			if err := adminSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				errCh <- err
+			}
+		}()
+	}
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -86,6 +145,11 @@ func main() {
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
 		logger.Error("gateway_shutdown_error", slog.String("error", err.Error()))
+	}
+	if adminSrv != nil {
+		if err := adminSrv.Shutdown(ctx); err != nil {
+			logger.Error("admin_shutdown_error", slog.String("error", err.Error()))
+		}
 	}
 	sessions.Shutdown()
 	logger.Info("gateway_stopped")

@@ -17,3 +17,18 @@ Self-hosted, zero-persistence, pure-Go (CGO_ENABLED=0) compliance proxy for Open
 - make fuzz
 - make cve-check
 - make build
+
+
+## Hardened Runtime & Audit Verification
+
+Run with core dumps disabled so RAM vault bytes can never spill to disk:
+
+```bash
+docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true --ulimit core=0 -p 8080:8080 compliance-gateway:v0.1-local
+```
+
+Verify tamper-evident NDJSON audit logs offline:
+
+```bash
+./bin/gateway-audit-verify --input /path/to/audit.ndjson --strict-schema --hmac-key-env AUDIT_SIGNING_KEY
+```

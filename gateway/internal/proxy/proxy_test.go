@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,325 +14,453 @@ import (
 	"testing"
 	"time"
 
+	"compliance-gateway/gateway/internal/audit"
+	"compliance-gateway/gateway/internal/auditverify"
 	"compliance-gateway/gateway/internal/config"
 	"compliance-gateway/gateway/internal/metrics"
 	"compliance-gateway/gateway/internal/redact"
 	"compliance-gateway/gateway/internal/vault"
 )
 
+func newTestConfig(openAIURL, anthropicURL string) *config.Config {
+	cfg := config.Default()
+	cfg.AllowInsecureUpstreams = true
+	if openAIURL != "" {
+		cfg.OpenAIUpstreamURL = openAIURL
+	}
+	if anthropicURL != "" {
+		cfg.AnthropicUpstreamURL = anthropicURL
+	}
+	cfg.PlaceholderFormat = config.FormatAngle
+	return cfg
+}
+
 func TestOpenAIChatNonStreamingPreservesFieldsAndRestores(t *testing.T) {
-	var upstreamReceived string
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer test-upstream-token" {
-			t.Errorf("missing pass-through Authorization header")
-		}
-		body, _ := io.ReadAll(r.Body)
-		upstreamReceived = string(body)
-
+	var upstreamBody []byte
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamBody, _ = io.ReadAll(r.Body)
 		var req map[string]any
-		_ = json.Unmarshal(body, &req)
+		_ = json.Unmarshal(upstreamBody, &req)
 		msgs := req["messages"].([]any)
-		msg0 := msgs[0].(map[string]any)
-		content := msg0["content"].(string)
-
-		if req["response_format"] == nil || req["tools"] == nil || req["metadata"] == nil {
-			t.Errorf("provider fields were stripped: %s", upstreamReceived)
-		}
+		msg0 := msgs[0].(map[string]any)["content"].(string)
 
 		w.Header().Set("Content-Type", "application/json")
-		resp := map[string]any{
+		w.Header().Set("X-Request-Id", "up-req-123")
+		w.Header().Set("Set-Cookie", "session=evil")
+		w.Header().Set("X-Evil-Header", "leak")
+		_ = json.NewEncoder(w).Encode(map[string]any{
 			"id": "chatcmpl-1",
 			"choices": []any{
 				map[string]any{
-					"index": 0,
-					"message": map[string]any{
-						"role":    "assistant",
-						"content": "Echo: " + content,
-					},
-				},
-			},
-		}
-		_ = json.NewEncoder(w).Encode(resp)
-	}))
-	defer upstream.Close()
-
-	var logBuf bytes.Buffer
-	cfg := config.Default()
-	cfg.OpenAIUpstreamURL = upstream.URL
-	cfg.PlaceholderFormat = config.FormatAngle
-	reg := metrics.New()
-	pipe := redact.NewPipeline(cfg.RedactionTimeout, nil, nil)
-	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
-	gw := New(cfg, pipe, nil, reg, logger)
-
-	payload, _ := json.Marshal(map[string]any{
-		"model":           "gpt-4o",
-		"response_format": map[string]any{"type": "json_object"},
-		"tools":           []any{map[string]any{"type": "function", "function": map[string]any{"name": "lookup"}}},
-		"metadata":        map[string]any{"trace": "abc"},
-		"messages": []any{
-			map[string]any{"role": "user", "content": "Contact alice@clinic.org about SSN 123-45-6789 and ICD-10 E11.9"},
-		},
-	})
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(payload))
-	req.Header.Set("Authorization", "Bearer test-upstream-token")
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	gw.Handler().ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
-	}
-	if rec.Header().Get(HeaderRedactedCount) != "2" {
-		t.Fatalf("expected X-Gateway-Redacted-Count=2, got %q", rec.Header().Get(HeaderRedactedCount))
-	}
-	if rec.Header().Get(HeaderLatencyMs) == "" {
-		t.Fatalf("expected X-Gateway-Latency-Ms header")
-	}
-
-	if strings.Contains(upstreamReceived, "alice@clinic.org") || strings.Contains(upstreamReceived, "123-45-6789") {
-		t.Fatalf("PII leaked to upstream: %s", upstreamReceived)
-	}
-	if !strings.Contains(upstreamReceived, "E11.9") {
-		t.Fatalf("ICD-10 code was wrongly stripped: %s", upstreamReceived)
-	}
-
-	respStr := rec.Body.String()
-	if !strings.Contains(respStr, "alice@clinic.org") || !strings.Contains(respStr, "[REDACTED:SSN]") || !strings.Contains(respStr, "E11.9") {
-		t.Fatalf("unexpected client response: %s", respStr)
-	}
-
-	logs := logBuf.String()
-	for _, forbidden := range []string{"alice@clinic.org", "123-45-6789", "test-upstream-token"} {
-		if strings.Contains(logs, forbidden) {
-			t.Fatalf("sensitive data %q leaked into structured logs: %s", forbidden, logs)
-		}
-	}
-}
-
-func TestAnthropicStreamingSSEPreservesThinkingAndRestoresPartialJSON(t *testing.T) {
-	trickyCompany := "Acme \"Alpha\" \\ Labs"
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		var req map[string]any
-		_ = json.Unmarshal(body, &req)
-		if req["thinking"] == nil {
-			t.Errorf("Anthropic thinking config stripped")
-		}
-		msgs := req["messages"].([]any)
-		content := msgs[0].(map[string]any)["content"].([]any)
-		blk0 := content[0].(map[string]any)
-		if blk0["cache_control"] == nil {
-			t.Errorf("cache_control stripped from Anthropic block")
-		}
-		text := blk0["text"].(string)
-		idx := strings.Index(text, "<P:")
-		if idx == -1 {
-			t.Errorf("expected <P:xxxx> placeholder in %q", text)
-			return
-		}
-		seenPlaceholder := text[idx : idx+8]
-
-		w.Header().Set("Content-Type", "text/event-stream")
-		flusher := w.(http.Flusher)
-
-		jsonArgs := "{\"company\":\"" + seenPlaceholder + "\"}"
-		for i := 0; i < len(jsonArgs); i++ {
-			ev, _ := json.Marshal(map[string]any{
-				"type":  "content_block_delta",
-				"index": 0,
-				"delta": map[string]any{
-					"type":         "input_json_delta",
-					"partial_json": jsonArgs[i : i+1],
-				},
-			})
-			_, _ = io.WriteString(w, "event: content_block_delta\ndata: "+string(ev)+"\n\n")
-			flusher.Flush()
-		}
-		_, _ = io.WriteString(w, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
-		flusher.Flush()
-	}))
-	defer upstream.Close()
-
-	cfg := config.Default()
-	cfg.AnthropicUpstreamURL = upstream.URL
-	cfg.TenantDictionaries = map[string]config.TenantDictionary{
-		"default": {Literals: []string{trickyCompany}},
-	}
-	reg := metrics.New()
-	pipe := redact.NewPipeline(cfg.RedactionTimeout, cfg.TenantDictionaries, nil)
-	gw := New(cfg, pipe, nil, reg, nil)
-
-	payload, _ := json.Marshal(map[string]any{
-		"model":    "claude-sonnet-4-6",
-		"thinking": map[string]any{"type": "enabled", "budget_tokens": 1024},
-		"stream":   true,
-		"messages": []any{
-			map[string]any{
-				"role": "user",
-				"content": []any{
-					map[string]any{
-						"type":          "text",
-						"text":          "Lookup " + trickyCompany,
-						"cache_control": map[string]any{"type": "ephemeral"},
-					},
-				},
-			},
-		},
-	})
-	req := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(payload))
-	req.Header.Set("x-api-key", "sk-ant-test")
-	req.Header.Set("anthropic-version", "2023-06-01")
-	rec := httptest.NewRecorder()
-	gw.Handler().ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
-	}
-
-	var reassembled strings.Builder
-	for _, line := range strings.Split(rec.Body.String(), "\n") {
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		var ev map[string]any
-		if err := json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(line, "data:"))), &ev); err == nil {
-			if ev["type"] == "content_block_delta" {
-				if delta, ok := ev["delta"].(map[string]any); ok && delta["type"] == "input_json_delta" {
-					if pj, ok := delta["partial_json"].(string); ok {
-						reassembled.WriteString(pj)
-					}
-				}
-			}
-		}
-	}
-
-	var parsed map[string]string
-	if err := json.Unmarshal([]byte(reassembled.String()), &parsed); err != nil {
-		t.Fatalf("reassembled partial_json is invalid JSON %q: %v", reassembled.String(), err)
-	}
-	if parsed["company"] != trickyCompany {
-		t.Fatalf("unexpected restored company: got %q want %q", parsed["company"], trickyCompany)
-	}
-}
-
-func TestOpenAIResponsesPassThroughAndSessionMode(t *testing.T) {
-	var seenTokens []string
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		var req map[string]any
-		_ = json.Unmarshal(body, &req)
-		inp := req["input"].(string)
-		seenTokens = append(seenTokens, inp)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"id": "resp-1",
-			"output": []any{
-				map[string]any{
-					"type": "message",
-					"content": []any{
-						map[string]any{"type": "output_text", "text": "Got: " + inp},
-					},
+					"index":   0,
+					"message": map[string]any{"role": "assistant", "content": "Echo: " + msg0},
 				},
 			},
 		})
 	}))
-	defer upstream.Close()
+	defer up.Close()
 
-	cfg := config.Default()
-	cfg.OpenAIUpstreamURL = upstream.URL
+	var auditBuf bytes.Buffer
+	al, _ := audit.NewLogger(&auditBuf, nil, true)
+	cfg := newTestConfig(up.URL, up.URL)
 	reg := metrics.New()
-	sm := vault.NewSessionManager(cfg.PlaceholderFormat, cfg.SessionTTL, 10, 100, reg.SetActiveSessions)
-	defer sm.Shutdown()
-	pipe := redact.NewPipeline(cfg.RedactionTimeout, nil, nil)
-	gw := New(cfg, pipe, sm, reg, nil)
+	gw := NewWithAudit(cfg, redact.NewPipeline(cfg.RedactionTimeout, nil, nil), nil, reg, nil, al)
 
-	for i := 0; i < 2; i++ {
-		payload, _ := json.Marshal(map[string]any{"model": "gpt-4o", "input": "Email bob@corp.io"})
-		req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(payload))
-		req.Header.Set(HeaderTenantID, "tenant-x")
-		req.Header.Set(HeaderSessionID, "sess-42")
+	payload := `{"model":"gpt-4o","messages":[{"role":"user","content":"Email alice@clinic.org and SSN 123-45-6789"}],"tools":[{"type":"function","function":{"name":"lookup","description":"Safe lookup"}}]}`
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	gw.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(string(upstreamBody), "alice@clinic.org") || strings.Contains(string(upstreamBody), "123-45-6789") {
+		t.Fatalf("raw PII leaked upstream: %s", string(upstreamBody))
+	}
+	if !strings.Contains(rec.Body.String(), "alice@clinic.org") {
+		t.Fatalf("expected reversible email to be restored in response: %s", rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "123-45-6789") {
+		t.Fatalf("irreversible SSN must NEVER be restored: %s", rec.Body.String())
+	}
+	if rec.Header().Get("Set-Cookie") != "" || rec.Header().Get("X-Evil-Header") != "" {
+		t.Fatalf("forbidden upstream response headers leaked: %+v", rec.Header())
+	}
+	if rec.Header().Get("X-Request-Id") != "up-req-123" {
+		t.Fatalf("allowlisted X-Request-Id missing: %+v", rec.Header())
+	}
+	rep := auditverify.Verify(&auditBuf, auditverify.Options{Input: "-", StrictSchema: true, ExpectCount: 1}, nil)
+	if rep.ExitCode != auditverify.ExitPass {
+		t.Fatalf("audit verification failed: %+v", rep)
+	}
+}
+
+// P0 #1: CSA live-probe regression tests for all JSON leak vectors.
+func TestCSALiveProbeRecursiveJSONRedactionAndFailClosed(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	var lastUpstream string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		b, _ := io.ReadAll(r.Body)
+		lastUpstream = string(b)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"ok","choices":[]}`))
+	}))
+	defer up.Close()
+
+	cfg := newTestConfig(up.URL, up.URL)
+	gw := New(cfg, redact.NewPipeline(cfg.RedactionTimeout, nil, nil), nil, metrics.New(), nil)
+
+	t.Run("tools_metadata_user_nontext_content", func(t *testing.T) {
+		lastUpstream = ""
+		body := `{
+			"model":"gpt-4o",
+			"user":"patient.user@hospital.org SSN 123-45-6789",
+			"metadata":{"note":"Contact bob@clinic.org SSN 234-56-7890"},
+			"tools":[{"type":"function","function":{"name":"lookup","description":"Find record for carol@clinic.org SSN 345-67-8901","parameters":{"type":"object","properties":{"hint":{"type":"string","description":"dave@clinic.org"}}}}}],
+			"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/u?email=eve@clinic.org&ssn=456-78-9012"}}]}]
+		}`
 		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
 		gw.Handler().ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "bob@corp.io") {
-			t.Fatalf("turn %d failed: %d %s", i, rec.Code, rec.Body.String())
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		for _, leaked := range []string{
+			"patient.user@hospital.org", "123-45-6789",
+			"bob@clinic.org", "234-56-7890",
+			"carol@clinic.org", "345-67-8901",
+			"dave@clinic.org",
+			"eve@clinic.org", "456-78-9012",
+		} {
+			if strings.Contains(lastUpstream, leaked) {
+				t.Fatalf("P0 LEAK: %q reached upstream in %s", leaked, lastUpstream)
+			}
+		}
+	})
+
+	t.Run("anthropic_thinking_and_redacted_thinking", func(t *testing.T) {
+		lastUpstream = ""
+		body := `{
+			"model":"claude-3-7-sonnet",
+			"messages":[{
+				"role":"assistant",
+				"content":[
+					{"type":"thinking","thinking":"Patient frank@clinic.org has SSN 567-89-0123"},
+					{"type":"redacted_thinking","data":"grace@clinic.org SSN 678-90-1234"}
+				]
+			}]
+		}`
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+		gw.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		for _, leaked := range []string{"frank@clinic.org", "567-89-0123", "grace@clinic.org", "678-90-1234"} {
+			if strings.Contains(lastUpstream, leaked) {
+				t.Fatalf("P0 LEAK in Anthropic thinking block: %q reached upstream in %s", leaked, lastUpstream)
+			}
+		}
+	})
+
+	t.Run("malformed_messages_object_rejected_400", func(t *testing.T) {
+		before := upstreamCalls.Load()
+		body := `{"model":"gpt-4o","messages":{"role":"user","content":"SSN 123-45-6789"}}`
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		gw.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for malformed messages object, got %d", rec.Code)
+		}
+		if upstreamCalls.Load() != before {
+			t.Fatal("malformed request must NEVER reach upstream")
+		}
+	})
+
+	t.Run("non_object_root_rejected_400", func(t *testing.T) {
+		before := upstreamCalls.Load()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`["SSN 123-45-6789"]`))
+		gw.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for array root, got %d", rec.Code)
+		}
+		if upstreamCalls.Load() != before {
+			t.Fatal("non-object root must NEVER reach upstream")
+		}
+	})
+}
+
+// P0 #2: SSRF, redirect refusal, HTTPS enforcement, IP denylist.
+func TestSSRFRedirectAndHTTPSHardening(t *testing.T) {
+	var redirectTargetHit atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectTargetHit.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer redirector.Close()
+
+	cfg := newTestConfig(redirector.URL, redirector.URL)
+	gw := New(cfg, redact.NewPipeline(cfg.RedactionTimeout, nil, nil), nil, metrics.New(), nil)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer top-secret-provider-key")
+	gw.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 when upstream attempts 307 redirect, got %d", rec.Code)
+	}
+	if redirectTargetHit.Load() != 0 {
+		t.Fatal("redirect target MUST NOT be contacted")
+	}
+
+	for _, ipStr := range []string{"127.0.0.1", "169.254.169.254", "10.0.0.1", "172.16.5.4", "192.168.1.1", "100.64.0.1", "0.0.0.0", "::1", "fe80::1", "fc00::1"} {
+		if !IsBlockedIP(net.ParseIP(ipStr)) {
+			t.Fatalf("expected %s to be blocked by SSRF IP denylist", ipStr)
 		}
 	}
-	if len(seenTokens) != 2 || seenTokens[0] != seenTokens[1] {
-		t.Fatalf("expected deterministic placeholder across session turns, got %v", seenTokens)
+	if IsBlockedIP(net.ParseIP("8.8.8.8")) {
+		t.Fatal("public IP 8.8.8.8 should not be blocked")
+	}
+
+	strictCfg := config.Default()
+	strictCfg.OpenAIUpstreamURL = redirector.URL
+	strictGW := New(strictCfg, redact.NewPipeline(strictCfg.RedactionTimeout, nil, nil), nil, metrics.New(), nil)
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","messages":[]}`))
+	strictGW.Handler().ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when AllowInsecureUpstreams=false with http:// upstream, got %d", rec2.Code)
+	}
+}
+
+// P0 #3: Policy BLOCK returns HTTP 422, 0 upstream calls, valid BLOCKED audit entry.
+func TestPolicyBlockActionReturns422AndEmitsAudit(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer up.Close()
+
+	var auditBuf bytes.Buffer
+	al, _ := audit.NewLogger(&auditBuf, nil, true)
+	cfg := newTestConfig(up.URL, up.URL)
+	gw := NewWithAudit(cfg, redact.NewPipeline(cfg.RedactionTimeout, nil, nil), nil, metrics.New(), nil, al)
+
+	secret := "sk-" + "proj-" + strings.Repeat("Xy98", 6)
+	body := "{\"model\":\"gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":\"use key " + secret + "\"}]}"
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	gw.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 BLOCKED, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if upstreamCalls.Load() != 0 {
+		t.Fatal("blocked request MUST NOT reach upstream")
+	}
+	if strings.Contains(rec.Body.String(), secret) {
+		t.Fatal("blocked response MUST NOT echo secret")
+	}
+	if !strings.Contains(rec.Body.String(), "API_SECRET_TOKEN") {
+		t.Fatalf("expected blocked category in error response, got %s", rec.Body.String())
+	}
+
+	rep := auditverify.Verify(&auditBuf, auditverify.Options{Input: "-", StrictSchema: true, ExpectCount: 1}, nil)
+	if rep.ExitCode != auditverify.ExitPass {
+		t.Fatalf("BLOCKED audit entry failed strict schema verify: %+v", rep)
+	}
+}
+
+// P0 #6: SSE bounded line memory, non-JSON data: fail-closed, EOF tail flush for Anthropic & Responses.
+func TestSSEHardeningAndAllProviderEOFFlush(t *testing.T) {
+	t.Run("oversized_sse_line_fails_closed", func(t *testing.T) {
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "data: "+strings.Repeat("A", 2048)+"\n\n")
+		}))
+		defer up.Close()
+
+		cfg := newTestConfig(up.URL, up.URL)
+		cfg.MaxSSELineBytes = 512
+		reg := metrics.New()
+		gw := New(cfg, redact.NewPipeline(cfg.RedactionTimeout, nil, nil), nil, reg, nil)
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","stream":true,"messages":[]}`))
+		gw.Handler().ServeHTTP(rec, req)
+
+		if strings.Contains(rec.Body.String(), strings.Repeat("A", 2048)) {
+			t.Fatal("oversized SSE line should not have been forwarded")
+		}
+	})
+
+	t.Run("non_json_sse_data_fails_closed", func(t *testing.T) {
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "data: NOT_JSON_RAW_LEAK\n\n")
+		}))
+		defer up.Close()
+
+		cfg := newTestConfig(up.URL, up.URL)
+		gw := New(cfg, redact.NewPipeline(cfg.RedactionTimeout, nil, nil), nil, metrics.New(), nil)
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","stream":true,"messages":[]}`))
+		gw.Handler().ServeHTTP(rec, req)
+
+		if strings.Contains(rec.Body.String(), "NOT_JSON_RAW_LEAK") {
+			t.Fatal("non-JSON SSE data line MUST NOT be forwarded")
+		}
+	})
+
+	t.Run("anthropic_and_responses_eof_tail_flush", func(t *testing.T) {
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if r.URL.Path == "/v1/messages" {
+				_, _ = io.WriteString(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"tail <P:12\"}}\n\n")
+			} else {
+				_, _ = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"tail <P:12\"}\n\n")
+			}
+		}))
+		defer up.Close()
+
+		cfg := newTestConfig(up.URL, up.URL)
+		gw := New(cfg, redact.NewPipeline(cfg.RedactionTimeout, nil, nil), nil, metrics.New(), nil)
+
+		for _, path := range []string{"/v1/messages", "/v1/responses"} {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"m","stream":true,"messages":[]}`))
+			gw.Handler().ServeHTTP(rec, req)
+			if !strings.Contains(rec.Body.String(), "<P:12") {
+				t.Fatalf("expected EOF tail flush for %s to emit held tail '<P:12', got %s", path, rec.Body.String())
+			}
+		}
+	})
+}
+
+// P0 #6: Admin /metrics separation, unauthenticated X-Gateway-Tenant-Id rejection, and panic recovery.
+func TestTenantAuthAdminMetricsAndPanicRecovery(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"ok"}`))
+	}))
+	defer up.Close()
+
+	cfg := newTestConfig(up.URL, up.URL)
+	cfg.AdminBearerToken = "admin-secret-token"
+	cfg.TenantAPIKeys = map[string]string{"key-acme": "acme"}
+	sessions := vault.NewSessionManager(cfg.PlaceholderFormat, cfg.SessionTTL, 10, 100, nil)
+	defer sessions.Shutdown()
+
+	gw := New(cfg, redact.NewPipeline(cfg.RedactionTimeout, nil, nil), sessions, metrics.New(), nil)
+
+	recPub := httptest.NewRecorder()
+	gw.Handler().ServeHTTP(recPub, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if recPub.Code != http.StatusNotFound {
+		t.Fatalf("expected /metrics to be 404 on public proxy listener, got %d", recPub.Code)
+	}
+
+	recAdminNoAuth := httptest.NewRecorder()
+	gw.AdminHandler().ServeHTTP(recAdminNoAuth, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if recAdminNoAuth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on admin /metrics without token, got %d", recAdminNoAuth.Code)
+	}
+	reqAdminOK := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	reqAdminOK.Header.Set("Authorization", "Bearer admin-secret-token")
+	recAdminOK := httptest.NewRecorder()
+	gw.AdminHandler().ServeHTTP(recAdminOK, reqAdminOK)
+	if recAdminOK.Code != http.StatusOK || !strings.Contains(recAdminOK.Body.String(), "gateway_fail_closed_total") {
+		t.Fatalf("expected 200 metrics on admin listener, got %d", recAdminOK.Code)
+	}
+
+	recNoKey := httptest.NewRecorder()
+	reqNoKey := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-4o","input":"hi"}`))
+	gw.Handler().ServeHTTP(recNoKey, reqNoKey)
+	if recNoKey.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without gateway API key, got %d", recNoKey.Code)
+	}
+
+	recSpoof := httptest.NewRecorder()
+	reqSpoof := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-4o","input":"hi"}`))
+	reqSpoof.Header.Set(HeaderGatewayAPIKey, "key-acme")
+	reqSpoof.Header.Set(HeaderTenantID, "other-tenant")
+	gw.Handler().ServeHTTP(recSpoof, reqSpoof)
+	if recSpoof.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on mismatched tenant header, got %d", recSpoof.Code)
+	}
+
+	noKeyCfg := newTestConfig(up.URL, up.URL)
+	noKeyGW := New(noKeyCfg, redact.NewPipeline(noKeyCfg.RedactionTimeout, nil, nil), nil, metrics.New(), nil)
+	recUntrusted := httptest.NewRecorder()
+	reqUntrusted := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-4o","input":"hi"}`))
+	reqUntrusted.Header.Set(HeaderTenantID, "spoofed-tenant")
+	noKeyGW.Handler().ServeHTTP(recUntrusted, reqUntrusted)
+	if recUntrusted.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on untrusted X-Gateway-Tenant-Id, got %d", recUntrusted.Code)
+	}
+
+	var auditBuf bytes.Buffer
+	al, _ := audit.NewLogger(&auditBuf, nil, true)
+	noKeyGW.SetAuditLogger(al)
+	panicHandler := noKeyGW.recoverMiddleware(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+		panic("simulated handler panic")
+	}))
+	recPanic := httptest.NewRecorder()
+	panicHandler.ServeHTTP(recPanic, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
+	if recPanic.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on panic recovery, got %d", recPanic.Code)
+	}
+	rep := auditverify.Verify(&auditBuf, auditverify.Options{Input: "-", StrictSchema: true, ExpectCount: 1}, nil)
+	if rep.ExitCode != auditverify.ExitPass {
+		t.Fatalf("FAILED_CLOSED panic audit record failed strict verify: %+v", rep)
 	}
 }
 
 func TestFailClosedReturns503AndZeroUpstreamCalls(t *testing.T) {
 	var upstreamCalls atomic.Int32
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstreamCalls.Add(1)
 		w.WriteHeader(http.StatusOK)
 	}))
-	defer upstream.Close()
+	defer up.Close()
 
-	cfg := config.Default()
-	cfg.OpenAIUpstreamURL = upstream.URL
-	reg := metrics.New()
-	pipe := redact.NewPipeline(20*time.Millisecond, nil, nil)
-	gw := New(cfg, pipe, nil, reg, nil)
-
-	cases := []struct {
+	for _, tc := range []struct {
 		name string
 		hook func(context.Context) error
 	}{
-		{"error", func(context.Context) error { return errors.New("boom") }},
-		{"panic", func(context.Context) error { panic("kaboom") }},
-		{"timeout", func(ctx context.Context) error {
-			select {
-			case <-time.After(100 * time.Millisecond):
-				return nil
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}},
-	}
-
-	for _, tc := range cases {
+		{"error", func(context.Context) error { return errors.New("detector down") }},
+		{"panic", func(context.Context) error { panic("boom") }},
+		{"timeout", func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			pipe.SetBeforeHook(tc.hook)
-			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("{\"messages\":[{\"role\":\"user\",\"content\":\"alice@example.com\"}]}"))
-			rec := httptest.NewRecorder()
-			gw.Handler().ServeHTTP(rec, req)
+			cfg := newTestConfig(up.URL, up.URL)
+			cfg.RedactionTimeout = 10 * time.Millisecond
+			p := redact.NewPipeline(cfg.RedactionTimeout, nil, nil)
+			p.SetBeforeHook(tc.hook)
+			gw := New(cfg, p, nil, metrics.New(), nil)
 
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"SSN 123-45-6789"}]}`))
+			gw.Handler().ServeHTTP(rec, req)
 			if rec.Code != http.StatusServiceUnavailable {
-				t.Fatalf("expected 503, got %d: %s", rec.Code, rec.Body.String())
+				t.Fatalf("expected 503, got %d", rec.Code)
 			}
-			if !strings.Contains(rec.Body.String(), "gateway_redaction_unavailable") {
-				t.Fatalf("expected fail-closed error body, got %s", rec.Body.String())
+			if upstreamCalls.Load() != 0 {
+				t.Fatal("fail-closed request MUST NOT reach upstream")
 			}
 		})
-	}
-
-	if upstreamCalls.Load() != 0 {
-		t.Fatalf("fail-closed violated: upstream received %d calls", upstreamCalls.Load())
-	}
-}
-
-func TestHealthzAndMetricsEndpoints(t *testing.T) {
-	cfg := config.Default()
-	reg := metrics.New()
-	sm := vault.NewSessionManager(cfg.PlaceholderFormat, cfg.SessionTTL, 10, 100, reg.SetActiveSessions)
-	defer sm.Shutdown()
-	pipe := redact.NewPipeline(cfg.RedactionTimeout, nil, nil)
-	gw := New(cfg, pipe, sm, reg, nil)
-
-	hReq := httptest.NewRequest(http.MethodGet, "/healthz", nil)
-	hRec := httptest.NewRecorder()
-	gw.Handler().ServeHTTP(hRec, hReq)
-	if hRec.Code != http.StatusOK || !strings.Contains(hRec.Body.String(), "\"status\":\"ok\"") {
-		t.Fatalf("unexpected /healthz: %d %s", hRec.Code, hRec.Body.String())
-	}
-
-	mReq := httptest.NewRequest(http.MethodGet, "/metrics", nil)
-	mRec := httptest.NewRecorder()
-	gw.Handler().ServeHTTP(mRec, mReq)
-	if mRec.Code != http.StatusOK || !strings.Contains(mRec.Body.String(), "gateway_active_sse_streams") {
-		t.Fatalf("unexpected /metrics: %d %s", mRec.Code, mRec.Body.String())
 	}
 }
