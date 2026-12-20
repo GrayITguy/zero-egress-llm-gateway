@@ -63,7 +63,7 @@ func TestChecksums(t *testing.T) {
 }
 
 func TestIrreversibleNeverStoredInVault(t *testing.T) {
-	p := NewPipeline(250*time.Millisecond, nil, nil)
+	p := func() *Pipeline { p := NewPipeline(250*time.Millisecond, nil, nil); p.SetNERRequired(false); return p }()
 	v, err := vault.NewEphemeral(config.FormatSectionSeq, 100)
 	if err != nil {
 		t.Fatal(err)
@@ -97,7 +97,7 @@ func TestIrreversibleNeverStoredInVault(t *testing.T) {
 }
 
 func TestCredentialsTriggerPolicyBlock(t *testing.T) {
-	p := NewPipeline(250*time.Millisecond, nil, nil)
+	p := func() *Pipeline { p := NewPipeline(250*time.Millisecond, nil, nil); p.SetNERRequired(false); return p }()
 
 	// Build test secrets dynamically so static scanners do not flag literals.
 	cases := []struct {
@@ -140,7 +140,7 @@ func TestReversibleHealthcarePIIAndNewTier1Detectors(t *testing.T) {
 			Literals:        []string{"Project Nighthawk", "Nighthawk"},
 		},
 	}
-	p := NewPipeline(250*time.Millisecond, dicts, nil)
+	p := func() *Pipeline { p := NewPipeline(250*time.Millisecond, dicts, nil); p.SetNERRequired(false); return p }()
 	v, err := vault.NewEphemeral(config.FormatSectionSeq, 100)
 	if err != nil {
 		t.Fatal(err)
@@ -163,7 +163,7 @@ func TestReversibleHealthcarePIIAndNewTier1Detectors(t *testing.T) {
 }
 
 func TestAllowedICD10AndCPTPassThroughUntouched(t *testing.T) {
-	p := NewPipeline(250*time.Millisecond, nil, nil)
+	p := func() *Pipeline { p := NewPipeline(250*time.Millisecond, nil, nil); p.SetNERRequired(false); return p }()
 	v, err := vault.NewEphemeral(config.FormatSectionSeq, 100)
 	if err != nil {
 		t.Fatal(err)
@@ -197,19 +197,19 @@ func TestFailClosedOnErrorTimeoutAndPanic(t *testing.T) {
 	v, _ := vault.NewEphemeral(config.FormatSectionSeq, 100)
 	defer v.Close()
 
-	pErr := NewPipeline(250*time.Millisecond, nil, nil)
+	pErr := func() *Pipeline { p := NewPipeline(250*time.Millisecond, nil, nil); p.SetNERRequired(false); return p }()
 	pErr.SetBeforeHook(func(_ context.Context) error { return errors.New("boom") })
 	if _, err := pErr.Redact(context.Background(), "default", "test", v); !errors.Is(err, ErrFailClosed) {
 		t.Fatalf("expected ErrFailClosed on error, got %v", err)
 	}
 
-	pPanic := NewPipeline(250*time.Millisecond, nil, nil)
+	pPanic := func() *Pipeline { p := NewPipeline(250*time.Millisecond, nil, nil); p.SetNERRequired(false); return p }()
 	pPanic.SetBeforeHook(func(_ context.Context) error { panic("unexpected") })
 	if _, err := pPanic.Redact(context.Background(), "default", "test", v); !errors.Is(err, ErrFailClosed) {
 		t.Fatalf("expected ErrFailClosed on panic, got %v", err)
 	}
 
-	pTimeout := NewPipeline(5*time.Millisecond, nil, nil)
+	pTimeout := func() *Pipeline { p := NewPipeline(5*time.Millisecond, nil, nil); p.SetNERRequired(false); return p }()
 	pTimeout.SetBeforeHook(func(ctx context.Context) error {
 		<-ctx.Done()
 		return ctx.Err()

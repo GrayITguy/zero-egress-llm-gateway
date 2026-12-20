@@ -11,7 +11,7 @@ import (
 )
 
 func TestWeek2StreetAddressAndZIPCodeRecall(t *testing.T) {
-	p := NewPipeline(250*time.Millisecond, nil, nil)
+	p := func() *Pipeline { p := NewPipeline(250*time.Millisecond, nil, nil); p.SetNERRequired(false); return p }()
 	v, err := vault.NewEphemeral(config.FormatSectionSeq, 100)
 	if err != nil {
 		t.Fatal(err)
@@ -59,7 +59,7 @@ func TestWeek2StreetAddressAndZIPCodeRecall(t *testing.T) {
 }
 
 func TestWeek2IPv6RecallAndTimestampSafety(t *testing.T) {
-	p := NewPipeline(250*time.Millisecond, nil, nil)
+	p := func() *Pipeline { p := NewPipeline(250*time.Millisecond, nil, nil); p.SetNERRequired(false); return p }()
 	v, err := vault.NewEphemeral(config.FormatSectionSeq, 100)
 	if err != nil {
 		t.Fatal(err)
@@ -98,7 +98,7 @@ func TestWeek2IPv6RecallAndTimestampSafety(t *testing.T) {
 }
 
 func TestWeek2DriversLicenseAndBankAccountRecall(t *testing.T) {
-	p := NewPipeline(250*time.Millisecond, nil, nil)
+	p := func() *Pipeline { p := NewPipeline(250*time.Millisecond, nil, nil); p.SetNERRequired(false); return p }()
 	v, err := vault.NewEphemeral(config.FormatSectionSeq, 100)
 	if err != nil {
 		t.Fatal(err)
@@ -159,7 +159,7 @@ func TestWeek2DriversLicenseAndBankAccountRecall(t *testing.T) {
 }
 
 func TestWeek2ZeroFalsePositivesOnClinicalCodesAndStaticPrefixes(t *testing.T) {
-	p := NewPipeline(250*time.Millisecond, nil, nil)
+	p := func() *Pipeline { p := NewPipeline(250*time.Millisecond, nil, nil); p.SetNERRequired(false); return p }()
 	v, err := vault.NewEphemeral(config.FormatSectionSeq, 100)
 	if err != nil {
 		t.Fatal(err)
@@ -187,7 +187,7 @@ func TestWeek2ZeroFalsePositivesOnClinicalCodesAndStaticPrefixes(t *testing.T) {
 }
 
 func TestCSAFollowupDriversLicenseFormats(t *testing.T) {
-	p := NewPipeline(250*time.Millisecond, nil, nil)
+	p := func() *Pipeline { p := NewPipeline(250*time.Millisecond, nil, nil); p.SetNERRequired(false); return p }()
 	v, err := vault.NewEphemeral(config.FormatSectionSeq, 100)
 	if err != nil {
 		t.Fatal(err)
@@ -216,7 +216,7 @@ func TestCSAFollowupDriversLicenseFormats(t *testing.T) {
 }
 
 func TestCSAFollowupGroupedBankAccount(t *testing.T) {
-	p := NewPipeline(250*time.Millisecond, nil, nil)
+	p := func() *Pipeline { p := NewPipeline(250*time.Millisecond, nil, nil); p.SetNERRequired(false); return p }()
 	v, err := vault.NewEphemeral(config.FormatSectionSeq, 100)
 	if err != nil {
 		t.Fatal(err)
@@ -253,7 +253,7 @@ func TestCSAFollowupGroupedBankAccount(t *testing.T) {
 }
 
 func TestCSAFollowupLowercaseStreetAndPOBox(t *testing.T) {
-	p := NewPipeline(250*time.Millisecond, nil, nil)
+	p := func() *Pipeline { p := NewPipeline(250*time.Millisecond, nil, nil); p.SetNERRequired(false); return p }()
 	v, err := vault.NewEphemeral(config.FormatSectionSeq, 100)
 	if err != nil {
 		t.Fatal(err)
@@ -276,7 +276,7 @@ func TestCSAFollowupLowercaseStreetAndPOBox(t *testing.T) {
 }
 
 func TestCSAFollowupClinicalAndStaticPrefixFalsePositives(t *testing.T) {
-	p := NewPipeline(250*time.Millisecond, nil, nil)
+	p := func() *Pipeline { p := NewPipeline(250*time.Millisecond, nil, nil); p.SetNERRequired(false); return p }()
 	v, err := vault.NewEphemeral(config.FormatSectionSeq, 100)
 	if err != nil {
 		t.Fatal(err)

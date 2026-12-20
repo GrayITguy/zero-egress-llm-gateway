@@ -1,0 +1,110 @@
+# Compliance-First AI Gateway + Isolated Tier 2 NER Sidecar (UDS)
+#
+# PR #5 SCOPE: Tier 2 NER UDS protocol & fail-closed scaffold ONLY. The sidecar runs the
+# deterministic pure-Go baseline engine ("baseline-pure-go-v0.1"), NOT ONNX inference.
+# Under hipaa-strict (ner_required: true) the gateway rejects the baseline engine and fails
+# closed (HTTP 503). The real ONNX INT8 runtime + weights land in PR #6.
+# Satisfies CSA Security Conditions #1-#7:
+# - Shared tmpfs Unix Domain Socket directory (/var/run/cag, mode 0700, uid/gid 65532:65532)
+# - ner-sidecar runs with network_mode: none, read_only: true, cap_drop: [ALL], no-new-privileges, ulimit core=0
+# - Sidecar receives ONLY post-Tier-1 prose (never vault, tenant API keys, or audit HMAC key)
+# - Sidecar verifies model weights SHA-256 at startup before opening the UDS listener
+
+services:
+  ner-sidecar:
+    build:
+      context: .
+      dockerfile: Dockerfile.ner-sidecar
+    image: compliance-ner-sidecar:v0.1-local
+    restart: unless-stopped
+    network_mode: none
+    read_only: true
+    user: "65532:65532"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    environment:
+      NER_SOCKET_PATH: "/var/run/cag/ner.sock"
+      NER_MODEL_PATH: "/models/model.onnx"
+      NER_MODEL_SHA256: "${NER_MODEL_SHA256:?NER_MODEL_SHA256 must be set}"
+      NER_MAX_REQUEST_BYTES: "262144"
+      NER_MAX_RESPONSE_BYTES: "262144"
+    volumes:
+      - type: volume
+        source: cag_uds_tmpfs
+        target: /var/run/cag
+      # Mount verified model weights read-only (SHA-256 checked at startup; used by the PR #6 ONNX engine):
+      # - ./models/model.onnx:/models/model.onnx:ro
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+        reservations:
+          cpus: "0.25"
+          memory: 128M
+
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: compliance-gateway:v0.1-local
+    restart: unless-stopped
+    read_only: true
+    user: "65532:65532"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    ports:
+      - "8080:8080"
+    depends_on:
+      - ner-sidecar
+    environment:
+      GATEWAY_LISTEN_ADDR: ":8080"
+      GATEWAY_ADMIN_LISTEN_ADDR: "127.0.0.1:9090"
+      GATEWAY_VAULT_LIFECYCLE: "per_request"
+      GATEWAY_SESSION_MODE_ENABLED: "false"
+      GATEWAY_PLACEHOLDER_FORMAT: "section_seq"
+      GATEWAY_PER_REQUEST_VAULT_TTL: "60s"
+      GATEWAY_POLICY_PROFILE: "hipaa-strict"
+      GATEWAY_REDACTION_TIMEOUT: "250ms"
+      GATEWAY_NER_ENABLED: "true"
+      GATEWAY_NER_SOCKET_PATH: "/var/run/cag/ner.sock"
+      GATEWAY_NER_TIMEOUT: "150ms"
+      GATEWAY_NER_MAX_REQUEST_BYTES: "262144"
+      GATEWAY_NER_MAX_RESPONSE_BYTES: "262144"
+      GATEWAY_NER_MAX_SPANS_PER_SEGMENT: "512"
+      GATEWAY_NER_MIN_CONFIDENCE: "0.70"
+      GATEWAY_LOG_LEVEL: "info"
+      OPENAI_UPSTREAM_URL: "https://api.openai.com"
+      ANTHROPIC_UPSTREAM_URL: "https://api.anthropic.com"
+    volumes:
+      - type: volume
+        source: cag_uds_tmpfs
+        target: /var/run/cag
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 256M
+        reservations:
+          cpus: "0.25"
+          memory: 64M
+
+volumes:
+  cag_uds_tmpfs:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=4m,mode=0700,uid=65532,gid=65532"

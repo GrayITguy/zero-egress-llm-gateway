@@ -54,17 +54,25 @@ type Result struct {
 	TierNER           int
 }
 
-// Pipeline executes Tier 1 deterministic redaction with strict fail-closed & policy enforcement.
+// NERSegmentTask describes one post-Tier-1 prose segment queued for batched Tier 2 NER.
+type NERSegmentTask struct {
+	Text              string
+	ForceIrreversible bool
+}
+
+// Pipeline executes Tier 1 deterministic redaction followed by isolated post-Tier-1 Tier 2 NER
+// with strict fail-closed & policy enforcement.
 type Pipeline struct {
-	timeout    time.Duration
-	tenantAC   map[string]*AhoCorasick
-	ner        NERDetector
-	policy     *policy.ActivePolicy
-	beforeHook func(ctx context.Context) error
+	timeout     time.Duration
+	tenantAC    map[string]*AhoCorasick
+	ner         NERDetector
+	nerRequired bool
+	policy      *policy.ActivePolicy
+	beforeHook  func(ctx context.Context) error
 }
 
 // NewPipeline compiles per-tenant Aho-Corasick dictionaries and prepares the redaction pipeline
-// using the default embedded hipaa-strict policy.
+// using the default embedded hipaa-strict policy (which defaults to ner_required: true).
 func NewPipeline(timeout time.Duration, dicts map[string]config.TenantDictionary, ner NERDetector) *Pipeline {
 	pol, _ := policy.LoadDefault("hipaa-strict")
 	return NewPipelineWithPolicy(timeout, dicts, ner, pol)
@@ -85,10 +93,11 @@ func NewPipelineWithPolicy(timeout time.Duration, dicts map[string]config.Tenant
 		}
 	}
 	return &Pipeline{
-		timeout:  timeout,
-		tenantAC: compiled,
-		ner:      ner,
-		policy:   pol,
+		timeout:     timeout,
+		tenantAC:    compiled,
+		ner:         ner,
+		nerRequired: pol.NERRequired,
+		policy:      pol,
 	}
 }
 
@@ -97,31 +106,70 @@ func (p *Pipeline) Policy() *policy.ActivePolicy {
 	return p.policy
 }
 
+// NERRequired reports whether Tier 2 NER failures or unavailability must fail closed (HTTP 503).
+func (p *Pipeline) NERRequired() bool {
+	return p != nil && p.nerRequired
+}
+
+// SetNERRequired overrides the policy default for Tier 2 NER fail-closed enforcement.
+func (p *Pipeline) SetNERRequired(required bool) {
+	if p != nil {
+		p.nerRequired = required
+	}
+}
+
+// HasNER reports whether a Tier 2 NER detector is configured on this pipeline.
+func (p *Pipeline) HasNER() bool {
+	return p != nil && p.ner != nil
+}
+
 // SetBeforeHook installs an optional hook invoked inside the fail-closed boundary (for testing).
 func (p *Pipeline) SetBeforeHook(fn func(ctx context.Context) error) {
 	p.beforeHook = fn
 }
 
-// Redact normalizes, escapes spoofed placeholders, detects, applies policy actions,
-// resolves overlaps, and replaces spans. Any error, panic, or deadline returns ErrFailClosed.
+// Redact executes Tier 1 deterministic redaction and (when configured or required) Tier 2 NER
+// strictly on the post-Tier-1 prose. Any error, panic, or deadline returns ErrFailClosed.
 // Any BLOCK match returns *BlockedError (wrapping ErrBlocked).
 func (p *Pipeline) Redact(ctx context.Context, tenantID, input string, store vault.Store) (Result, error) {
 	if store == nil {
 		return Result{}, fmt.Errorf("%w: nil vault store", ErrFailClosed)
 	}
-	return p.redactInternal(ctx, tenantID, input, store, false)
+	return p.redactFull(ctx, tenantID, input, store, false)
 }
 
 // RedactIrreversible executes the full fail-closed pipeline (normalization, all-syntax
-// anti-spoofing, Tier 1/2 detection, BLOCK enforcement) WITHOUT touching any reversible vault.
-// Every REDACT_REVERSIBLE span is emitted as an irreversible [[PII:<ENTITY>_REDACTED]] marker.
+// anti-spoofing, Tier 1 detection, post-Tier-1 Tier 2 NER, BLOCK enforcement) WITHOUT touching
+// any reversible vault. Every REDACT_REVERSIBLE span is emitted as [[PII:<ENTITY>_REDACTED]].
 // Used for non-message fields (metadata, user, id, tool_call_id) to enforce cross-field
 // blind-synthesis isolation (CSA Gate 1.9 / Condition #4).
 func (p *Pipeline) RedactIrreversible(ctx context.Context, tenantID, input string) (Result, error) {
-	return p.redactInternal(ctx, tenantID, input, nil, true)
+	return p.redactFull(ctx, tenantID, input, nil, true)
 }
 
-func (p *Pipeline) redactInternal(ctx context.Context, tenantID, input string, store vault.Store, forceIrreversible bool) (res Result, err error) {
+func (p *Pipeline) redactFull(ctx context.Context, tenantID, input string, store vault.Store, forceIrreversible bool) (Result, error) {
+	t1, err := p.RedactTier1(ctx, tenantID, input, store, forceIrreversible)
+	if err != nil {
+		return Result{}, err
+	}
+	if t1.Text == "" || (!p.nerRequired && p.ner == nil) {
+		return t1, nil
+	}
+	nerResults, err := p.ApplyNERBatch(ctx, []NERSegmentTask{{Text: t1.Text, ForceIrreversible: forceIrreversible}}, store)
+	if err != nil {
+		return Result{}, err
+	}
+	if len(nerResults) == 0 {
+		return t1, nil
+	}
+	return mergeResults(t1, nerResults[0]), nil
+}
+
+// RedactTier1 runs normalization, all-syntax anti-spoofing, Tier 1 deterministic + tenant
+// exact-literal detection, BLOCK enforcement, and Tier 1 replacement ONLY (no Tier 2 NER).
+// Callers batching multiple segments per request (e.g. proxy JSON walker) run RedactTier1
+// across all fields first, then invoke ApplyNERBatch ONCE on the resulting post-Tier-1 prose.
+func (p *Pipeline) RedactTier1(ctx context.Context, tenantID, input string, store vault.Store, forceIrreversible bool) (res Result, err error) {
 	if !forceIrreversible && store == nil {
 		return Result{}, fmt.Errorf("%w: nil vault store", ErrFailClosed)
 	}
@@ -172,7 +220,7 @@ func (p *Pipeline) redactInternal(ctx context.Context, tenantID, input string, s
 		return Result{}, fmt.Errorf("%w: %v", ErrFailClosed, err)
 	}
 
-	// Step 3: Extract candidate spans.
+	// Step 3: Extract Tier 1 candidate spans (deterministic + tenant exact literals).
 	var candidates []Span
 	candidates = append(candidates, extractIrreversible(escaped)...)
 	if err := rctx.Err(); err != nil {
@@ -187,15 +235,117 @@ func (p *Pipeline) redactInternal(ctx context.Context, tenantID, input string, s
 		return Result{}, fmt.Errorf("%w: %v", ErrFailClosed, err)
 	}
 
-	if p.ner != nil {
-		nerSpans, nerErr := p.ner.Detect(rctx, escaped)
-		if nerErr != nil {
-			return Result{}, fmt.Errorf("%w: ner: %v", ErrFailClosed, nerErr)
+	return p.applySpans(rctx, escaped, candidates, store, forceIrreversible)
+}
+
+// ApplyNERBatch executes Tier 2 NER on post-Tier-1 prose segments in ONE batched RPC
+// (when the detector implements BatchNERDetector), validates and applies policy actions,
+// and fails closed (ErrFailClosed) when ner_required is true and the sidecar is unavailable,
+// times out, or returns invalid/malformed spans.
+func (p *Pipeline) ApplyNERBatch(ctx context.Context, segments []NERSegmentTask, store vault.Store) (results []Result, err error) {
+	if len(segments) == 0 {
+		return nil, nil
+	}
+	if p.policy == nil {
+		return nil, fmt.Errorf("%w: nil redaction policy", ErrFailClosed)
+	}
+
+	defer func() {
+		if rec := recover(); rec != nil {
+			results = nil
+			err = fmt.Errorf("%w: ner panic: %v", ErrFailClosed, rec)
 		}
-		for i := range nerSpans {
-			nerSpans[i].Tier = "ner"
+	}()
+
+	passthrough := func() []Result {
+		out := make([]Result, len(segments))
+		for i, seg := range segments {
+			out[i] = Result{
+				Text:   seg.Text,
+				Counts: map[CountKey]int{},
+				ByType: map[string]int{},
+			}
 		}
-		candidates = append(candidates, nerSpans...)
+		return out
+	}
+
+	if p.ner == nil {
+		if p.nerRequired {
+			return nil, fmt.Errorf("%w: tier 2 ner required by policy %q but sidecar is unavailable", ErrFailClosed, p.policy.ProfileID)
+		}
+		return passthrough(), nil
+	}
+
+	rctx, cancel := context.WithTimeout(ctx, p.timeout)
+	defer cancel()
+
+	if err := rctx.Err(); err != nil {
+		if p.nerRequired {
+			return nil, fmt.Errorf("%w: %v", ErrFailClosed, err)
+		}
+		return passthrough(), nil
+	}
+
+	texts := make([]string, len(segments))
+	for i, seg := range segments {
+		texts[i] = seg.Text
+	}
+
+	var batchSpans [][]Span
+	engine := ""
+	engineKnown := false
+	if reporter, ok := p.ner.(EngineReporter); ok {
+		batchSpans, engine, err = reporter.DetectBatchWithEngine(rctx, texts)
+		engineKnown = true
+	} else if batcher, ok := p.ner.(BatchNERDetector); ok {
+		batchSpans, err = batcher.DetectBatch(rctx, texts)
+	} else {
+		batchSpans = make([][]Span, len(texts))
+		for i, t := range texts {
+			batchSpans[i], err = p.ner.Detect(rctx, t)
+			if err != nil {
+				break
+			}
+		}
+	}
+	if err != nil {
+		if p.nerRequired {
+			return nil, fmt.Errorf("%w: ner: %v", ErrFailClosed, err)
+		}
+		return passthrough(), nil
+	}
+	// CSA B1 (Path b): when the policy requires Tier 2 NER, only a verified ML engine
+	// (e.g. "onnx-*", delivered in PR #6) satisfies the requirement. The PR #5 scaffold
+	// engine "baseline-pure-go-v0.1", stub/test engines, or detectors that do not report
+	// an engine identifier fail closed. Non-required profiles accept the scaffold best-effort.
+	if err == nil && p.nerRequired && (!engineKnown || !IsVerifiedMLEngine(engine)) {
+		return nil, fmt.Errorf("%w: %v", ErrFailClosed, ErrNEREngineNotVerifiedML)
+	}
+	if len(batchSpans) != len(segments) {
+		if p.nerRequired {
+			return nil, fmt.Errorf("%w: ner result count mismatch (%d != %d)", ErrFailClosed, len(batchSpans), len(segments))
+		}
+		return passthrough(), nil
+	}
+
+	out := make([]Result, len(segments))
+	for i, seg := range segments {
+		spans := batchSpans[i]
+		for j := range spans {
+			spans[j].Tier = "ner"
+		}
+		segRes, applyErr := p.applySpans(rctx, seg.Text, spans, store, seg.ForceIrreversible)
+		if applyErr != nil {
+			return nil, applyErr
+		}
+		out[i] = segRes
+	}
+	return out, nil
+}
+
+func (p *Pipeline) applySpans(rctx context.Context, text string, candidates []Span, store vault.Store, forceIrreversible bool) (Result, error) {
+	if !forceIrreversible && store == nil {
+		return Result{}, fmt.Errorf("%w: nil vault store", ErrFailClosed)
 	}
 
 	// Apply policy action mapping to every candidate span.
@@ -214,7 +364,7 @@ func (p *Pipeline) redactInternal(ctx context.Context, tenantID, input string, s
 	}
 
 	if len(filtered) == 0 {
-		return Result{Text: escaped, Counts: map[CountKey]int{}, ByType: map[string]int{}}, nil
+		return Result{Text: text, Counts: map[CountKey]int{}, ByType: map[string]int{}}, nil
 	}
 
 	selected := resolveOverlaps(filtered)
@@ -229,7 +379,7 @@ func (p *Pipeline) redactInternal(ctx context.Context, tenantID, input string, s
 	counts := make(map[CountKey]int)
 	byType := make(map[string]int)
 	var out strings.Builder
-	out.Grow(len(escaped))
+	out.Grow(len(text))
 
 	cursor := 0
 	total := 0
@@ -244,12 +394,12 @@ func (p *Pipeline) redactInternal(ctx context.Context, tenantID, input string, s
 		if err := rctx.Err(); err != nil {
 			return Result{}, fmt.Errorf("%w: %v", ErrFailClosed, err)
 		}
-		if sp.Start < cursor || sp.End > len(escaped) || sp.Start >= sp.End {
+		if sp.Start < cursor || sp.End > len(text) || sp.Start >= sp.End {
 			continue
 		}
-		out.WriteString(escaped[cursor:sp.Start])
+		out.WriteString(text[cursor:sp.Start])
 
-		rawVal := escaped[sp.Start:sp.End]
+		rawVal := text[sp.Start:sp.End]
 		switch sp.Mode {
 		case ModeIrreversible:
 			out.WriteString("[[PII:" + sp.EntityType + "_REDACTED]]")
@@ -288,7 +438,7 @@ func (p *Pipeline) redactInternal(ctx context.Context, tenantID, input string, s
 		}
 		cursor = sp.End
 	}
-	out.WriteString(escaped[cursor:])
+	out.WriteString(text[cursor:])
 
 	return Result{
 		Text:              out.String(),
@@ -302,6 +452,34 @@ func (p *Pipeline) redactInternal(ctx context.Context, tenantID, input string, s
 		TierExactLiteral:  tierExact,
 		TierNER:           tierNER,
 	}, nil
+}
+
+func mergeResults(first, second Result) Result {
+	merged := Result{
+		Text:              second.Text,
+		Counts:            make(map[CountKey]int, len(first.Counts)+len(second.Counts)),
+		ByType:            make(map[string]int, len(first.ByType)+len(second.ByType)),
+		TotalRedacted:     first.TotalRedacted + second.TotalRedacted,
+		IrreversibleCount: first.IrreversibleCount + second.IrreversibleCount,
+		ReversibleCount:   first.ReversibleCount + second.ReversibleCount,
+		AuditOnlyCount:    first.AuditOnlyCount + second.AuditOnlyCount,
+		TierDeterministic: first.TierDeterministic + second.TierDeterministic,
+		TierExactLiteral:  first.TierExactLiteral + second.TierExactLiteral,
+		TierNER:           first.TierNER + second.TierNER,
+	}
+	for k, v := range first.Counts {
+		merged.Counts[k] += v
+	}
+	for k, v := range second.Counts {
+		merged.Counts[k] += v
+	}
+	for k, v := range first.ByType {
+		merged.ByType[k] += v
+	}
+	for k, v := range second.ByType {
+		merged.ByType[k] += v
+	}
+	return merged
 }
 
 // resolveOverlaps picks non-overlapping spans, preferring:
