@@ -72,14 +72,17 @@ func main() {
 	}
 
 	reg := metrics.New()
-	sessions := vault.NewSessionManager(
-		cfg.PlaceholderFormat,
-		cfg.SessionTTL,
-		cfg.MaxSessions,
-		cfg.MaxEntriesPerSession,
-		reg.SetActiveSessions,
-	)
-	defer sessions.Shutdown()
+	var sessions *vault.SessionManager
+	if cfg.IsSessionMode() {
+		sessions = vault.NewSessionManager(
+			cfg.PlaceholderFormat,
+			cfg.SessionTTL,
+			cfg.MaxSessions,
+			cfg.MaxEntriesPerSession,
+			reg.SetActiveSessions,
+		)
+		defer sessions.Shutdown()
+	}
 
 	ner, err := redact.NewOptionalNER("")
 	if err != nil {
@@ -113,7 +116,9 @@ func main() {
 			slog.String("listen_addr", cfg.ListenAddr),
 			slog.String("admin_listen_addr", cfg.AdminListenAddr),
 			slog.String("policy_profile", activePolicy.ProfileID),
+			slog.String("vault_lifecycle", string(cfg.VaultLifecycle)),
 			slog.String("placeholder_format", string(cfg.PlaceholderFormat)),
+			slog.Duration("per_request_vault_ttl", cfg.PerRequestVaultTTL),
 			slog.Duration("session_ttl", cfg.SessionTTL),
 			slog.Duration("redaction_timeout", cfg.RedactionTimeout),
 		)
@@ -151,7 +156,9 @@ func main() {
 			logger.Error("admin_shutdown_error", slog.String("error", err.Error()))
 		}
 	}
-	sessions.Shutdown()
+	if sessions != nil {
+		sessions.Shutdown()
+	}
 	logger.Info("gateway_stopped")
 }
 

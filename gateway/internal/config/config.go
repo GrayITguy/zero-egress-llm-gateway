@@ -13,18 +13,28 @@ import (
 )
 
 const (
-	MinSessionTTL          = 1 * time.Second
-	MaxSessionTTL          = 120 * time.Second // Aligned with CSA vault_max_ttl_seconds: 120
+	MinPerRequestVaultTTL  = 1 * time.Second
+	MaxPerRequestVaultTTL  = 120 * time.Second // Hard cap per CSA vault_max_ttl_seconds: 120
+	MinSessionTTL          = 15 * time.Minute  // CSA session_ttl_min_minutes: 15 (absolute, non-sliding)
+	MaxSessionTTL          = 60 * time.Minute  // CSA session_ttl_max_minutes: 60 (absolute, non-sliding)
 	DefaultMaxSSELineBytes = 1 << 20           // 1 MiB
 )
 
-// PlaceholderFormat identifies the reversible placeholder syntax.
+// PlaceholderFormat identifies the canonical reversible placeholder syntax.
+// Retired formats (angle, bracket) are rejected by config validation.
 type PlaceholderFormat string
 
 const (
-	FormatAngle   PlaceholderFormat = "angle"   // <P:a7f3c91e>
-	FormatBracket PlaceholderFormat = "bracket" // [[PII_EMAIL_A7F3C91E]]
-	FormatSection PlaceholderFormat = "section" // §Pa7f3c91e
+	FormatSectionSeq PlaceholderFormat = "section_seq" // §P<seq> (e.g. §P1, §P2) — default for per_request
+	FormatSectionHex PlaceholderFormat = "section_hex" // §<8hex> (e.g. §a7f3c910) — required for session mode
+)
+
+// VaultLifecycle identifies whether the ephemeral RAM vault is scoped to a single request or an opt-in session.
+type VaultLifecycle string
+
+const (
+	VaultLifecyclePerRequest VaultLifecycle = "per_request"
+	VaultLifecycleSession    VaultLifecycle = "session"
 )
 
 // TenantDictionary defines per-tenant exact-literal redaction rules.
@@ -46,7 +56,10 @@ type Config struct {
 	RedactionTimeout       time.Duration               `yaml:"redaction_timeout"`
 	MaxBodyBytes           int64                       `yaml:"max_body_bytes"`
 	MaxSSELineBytes        int                         `yaml:"max_sse_line_bytes"`
+	VaultLifecycle         VaultLifecycle              `yaml:"vault_lifecycle"`
+	SessionModeEnabled     bool                        `yaml:"session_mode_enabled"`
 	PlaceholderFormat      PlaceholderFormat           `yaml:"placeholder_format"`
+	PerRequestVaultTTL     time.Duration               `yaml:"per_request_vault_ttl"`
 	SessionTTL             time.Duration               `yaml:"session_ttl"`
 	MaxSessions            int                         `yaml:"max_sessions"`
 	MaxEntriesPerSession   int                         `yaml:"max_entries_per_session"`
@@ -61,6 +74,7 @@ type Config struct {
 }
 
 // Default returns a production-safe zero-persistence default configuration.
+// Default lifecycle is per_request with §P<seq> placeholders and a <=120s RAM vault.
 func Default() *Config {
 	return &Config{
 		ListenAddr:             ":8080",
@@ -73,8 +87,11 @@ func Default() *Config {
 		RedactionTimeout:       250 * time.Millisecond,
 		MaxBodyBytes:           16 << 20, // 16 MiB
 		MaxSSELineBytes:        DefaultMaxSSELineBytes,
-		PlaceholderFormat:      FormatAngle,
-		SessionTTL:             60 * time.Second,
+		VaultLifecycle:         VaultLifecyclePerRequest,
+		SessionModeEnabled:     false,
+		PlaceholderFormat:      FormatSectionSeq,
+		PerRequestVaultTTL:     60 * time.Second,
+		SessionTTL:             30 * time.Minute,
 		MaxSessions:            1000,
 		MaxEntriesPerSession:   10000,
 		PolicyProfile:          "hipaa-strict",
@@ -84,6 +101,11 @@ func Default() *Config {
 		TenantDictionaries:     map[string]TenantDictionary{},
 		LogLevel:               "info",
 	}
+}
+
+// IsSessionMode reports whether opt-in multi-turn session vaults are enabled.
+func (c *Config) IsSessionMode() bool {
+	return c.SessionModeEnabled || c.VaultLifecycle == VaultLifecycleSession
 }
 
 // Load reads optional YAML config from path, overlays environment variables, and validates.
@@ -105,6 +127,18 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	return cfg, nil
+}
+
+func normalizePlaceholderFormat(f PlaceholderFormat) PlaceholderFormat {
+	s := strings.TrimSpace(string(f))
+	switch strings.ToLower(s) {
+	case "section_seq", "§p<seq>":
+		return FormatSectionSeq
+	case "section_hex", "§<8hex>":
+		return FormatSectionHex
+	default:
+		return PlaceholderFormat(strings.ToLower(s))
+	}
 }
 
 func applyEnv(cfg *Config) error {
@@ -140,8 +174,18 @@ func applyEnv(cfg *Config) error {
 		}
 		cfg.AllowInsecureUpstreams = b
 	}
+	if v := strings.TrimSpace(os.Getenv("GATEWAY_VAULT_LIFECYCLE")); v != "" {
+		cfg.VaultLifecycle = VaultLifecycle(strings.ToLower(v))
+	}
+	if v := strings.TrimSpace(os.Getenv("GATEWAY_SESSION_MODE_ENABLED")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid GATEWAY_SESSION_MODE_ENABLED: %w", err)
+		}
+		cfg.SessionModeEnabled = b
+	}
 	if v := strings.TrimSpace(os.Getenv("GATEWAY_PLACEHOLDER_FORMAT")); v != "" {
-		cfg.PlaceholderFormat = PlaceholderFormat(strings.ToLower(v))
+		cfg.PlaceholderFormat = normalizePlaceholderFormat(PlaceholderFormat(v))
 	}
 	if v := strings.TrimSpace(os.Getenv("GATEWAY_REDACTION_TIMEOUT")); v != "" {
 		d, err := time.ParseDuration(v)
@@ -149,6 +193,13 @@ func applyEnv(cfg *Config) error {
 			return fmt.Errorf("invalid GATEWAY_REDACTION_TIMEOUT: %w", err)
 		}
 		cfg.RedactionTimeout = d
+	}
+	if v := strings.TrimSpace(os.Getenv("GATEWAY_PER_REQUEST_VAULT_TTL")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("invalid GATEWAY_PER_REQUEST_VAULT_TTL: %w", err)
+		}
+		cfg.PerRequestVaultTTL = d
 	}
 	if v := strings.TrimSpace(os.Getenv("GATEWAY_SESSION_TTL")); v != "" {
 		d, err := time.ParseDuration(v)
@@ -193,7 +244,7 @@ func applyEnv(cfg *Config) error {
 	return nil
 }
 
-// Validate enforces all security and operational invariants.
+// Validate enforces all security, placeholder-lock, and operational invariants.
 func (c *Config) Validate() error {
 	if c.ListenAddr == "" {
 		return errors.New("listen_addr must not be empty")
@@ -210,14 +261,53 @@ func (c *Config) Validate() error {
 	if c.MaxSSELineBytes <= 0 {
 		c.MaxSSELineBytes = DefaultMaxSSELineBytes
 	}
-	switch c.PlaceholderFormat {
-	case FormatAngle, FormatBracket, FormatSection:
-	default:
-		return fmt.Errorf("unsupported placeholder_format %q (must be angle, bracket, or section)", c.PlaceholderFormat)
+
+	if c.VaultLifecycle == "" {
+		if c.SessionModeEnabled {
+			c.VaultLifecycle = VaultLifecycleSession
+		} else {
+			c.VaultLifecycle = VaultLifecyclePerRequest
+		}
 	}
-	if c.SessionTTL < MinSessionTTL || c.SessionTTL > MaxSessionTTL {
+	switch c.VaultLifecycle {
+	case VaultLifecyclePerRequest, VaultLifecycleSession:
+	default:
+		return fmt.Errorf("unsupported vault_lifecycle %q (must be per_request or session)", c.VaultLifecycle)
+	}
+
+	c.PlaceholderFormat = normalizePlaceholderFormat(c.PlaceholderFormat)
+	switch c.PlaceholderFormat {
+	case FormatSectionSeq, FormatSectionHex:
+	default:
+		return fmt.Errorf("unsupported or retired placeholder_format %q (must be section_seq or section_hex)", c.PlaceholderFormat)
+	}
+
+	if c.PerRequestVaultTTL < MinPerRequestVaultTTL || c.PerRequestVaultTTL > MaxPerRequestVaultTTL {
+		return fmt.Errorf("per_request_vault_ttl must be between %s and %s (got %s)", MinPerRequestVaultTTL, MaxPerRequestVaultTTL, c.PerRequestVaultTTL)
+	}
+
+	if c.IsSessionMode() {
+		// Gate 1.9 / 4.12: sequential §P<seq> MUST be rejected when session mode is enabled.
+		if c.PlaceholderFormat == FormatSectionSeq {
+			return errors.New("placeholder_format section_seq (§P<seq>) is forbidden in session mode; use section_hex (§<8hex>)")
+		}
+		// Gate 1.9 / 4.12: authenticated tenant API keys are mandatory in session mode (no default tenant fallback).
+		if len(c.TenantAPIKeys) == 0 {
+			return errors.New("session mode requires at least one entry in tenant_api_keys (unauthenticated default tenant is forbidden)")
+		}
+		for k, tenant := range c.TenantAPIKeys {
+			if strings.TrimSpace(k) == "" || strings.TrimSpace(tenant) == "" {
+				return errors.New("tenant_api_keys must not contain empty keys or tenant IDs")
+			}
+		}
+		// Gate 1.9 / 4.12: absolute session TTL must be within [15m, 60m].
+		if c.SessionTTL < MinSessionTTL || c.SessionTTL > MaxSessionTTL {
+			return fmt.Errorf("session_ttl must be between %s and %s in session mode (got %s)", MinSessionTTL, MaxSessionTTL, c.SessionTTL)
+		}
+	} else if c.SessionTTL != 0 && (c.SessionTTL < MinSessionTTL || c.SessionTTL > MaxSessionTTL) {
 		return fmt.Errorf("session_ttl must be between %s and %s (got %s)", MinSessionTTL, MaxSessionTTL, c.SessionTTL)
 	}
+
 	if c.MaxSessions <= 0 {
 		return errors.New("max_sessions must be positive")
 	}
