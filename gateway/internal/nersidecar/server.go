@@ -26,6 +26,12 @@ type ServerConfig struct {
 
 // Server serves Tier 2 NER batch inference strictly over a local Unix Domain Socket
 // with 0600 permissions, zero payload logging, zero disk retention, and panic recovery.
+// ModelDigestReporter is optionally implemented by Engine implementations that
+// report the verified SHA-256 hex digest of their loaded model weights.
+type ModelDigestReporter interface {
+	ModelSHA256() string
+}
+
 type Server struct {
 	cfg     ServerConfig
 	engine  Engine
@@ -125,7 +131,11 @@ func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok", "engine": s.engine.Name()})
+	resp := map[string]string{"status": "ok", "engine": s.engine.Name()}
+	if rep, ok := s.engine.(ModelDigestReporter); ok && rep.ModelSHA256() != "" {
+		resp["model_sha256"] = rep.ModelSHA256()
+	}
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request) {
@@ -172,7 +182,11 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	respPayload, err := json.Marshal(redact.NERBatchResponse{Engine: s.engine.Name(), Results: results})
+	modelDigest := ""
+	if rep, ok := s.engine.(ModelDigestReporter); ok {
+		modelDigest = rep.ModelSHA256()
+	}
+	respPayload, err := json.Marshal(redact.NERBatchResponse{Engine: s.engine.Name(), ModelSHA256: modelDigest, Results: results})
 	if err != nil {
 		s.writeJSONError(w, http.StatusInternalServerError, "marshal_error", len(req.Segments), totalSpans, start)
 		return

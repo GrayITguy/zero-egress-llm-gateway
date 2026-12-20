@@ -45,7 +45,11 @@ func TestCSAPIIInModelNeverLeaksToAuditOrUpstream(t *testing.T) {
 		var auditBuf bytes.Buffer
 		al, _ := audit.NewLogger(&auditBuf, nil, true)
 		cfg := newTestConfig(up.URL, up.URL)
-		gw := NewWithAudit(cfg, func() *redact.Pipeline { p := redact.NewPipeline(cfg.RedactionTimeout, nil, nil); p.SetNERRequired(false); return p }(), nil, metrics.New(), nil, al)
+		gw := NewWithAudit(cfg, func() *redact.Pipeline {
+			p := redact.NewPipeline(cfg.RedactionTimeout, nil, nil)
+			p.SetNERRequired(false)
+			return p
+		}(), nil, metrics.New(), nil, al)
 
 		rec := post(gw, "/v1/chat/completions", "{\"model\":\""+model+"\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")
 		if rec.Code != http.StatusOK {
@@ -71,7 +75,11 @@ func TestCSAPIIInModelNeverLeaksToAuditOrUpstream(t *testing.T) {
 	var auditBuf bytes.Buffer
 	al, _ := audit.NewLogger(&auditBuf, nil, true)
 	cfg := newTestConfig(up.URL, up.URL)
-	gw := NewWithAudit(cfg, func() *redact.Pipeline { p := redact.NewPipeline(cfg.RedactionTimeout, nil, nil); p.SetNERRequired(false); return p }(), nil, metrics.New(), nil, al)
+	gw := NewWithAudit(cfg, func() *redact.Pipeline {
+		p := redact.NewPipeline(cfg.RedactionTimeout, nil, nil)
+		p.SetNERRequired(false)
+		return p
+	}(), nil, metrics.New(), nil, al)
 	rec := post(gw, "/v1/chat/completions", "{\"model\":\"gpt-4o-2024-08-06\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")
 	if rec.Code != http.StatusOK || !strings.Contains(last, "\"model\":\"gpt-4o-2024-08-06\"") {
 		t.Fatalf("dated model slug must pass through untouched: %d %s", rec.Code, last)
@@ -87,7 +95,11 @@ func TestCSAJSONKeysAndIDFieldNeverLeakUpstream(t *testing.T) {
 	up := echoUpstream(&calls, &last)
 	defer up.Close()
 	cfg := newTestConfig(up.URL, up.URL)
-	gw := New(cfg, func() *redact.Pipeline { p := redact.NewPipeline(cfg.RedactionTimeout, nil, nil); p.SetNERRequired(false); return p }(), nil, metrics.New(), nil)
+	gw := New(cfg, func() *redact.Pipeline {
+		p := redact.NewPipeline(cfg.RedactionTimeout, nil, nil)
+		p.SetNERRequired(false)
+		return p
+	}(), nil, metrics.New(), nil)
 
 	body := "{\"model\":\"gpt-4o\",\"id\":\"123-45-6789\",\"metadata\":{\"bob@example.com\":\"x\",\"123-45-6789\":\"y\",\"safe_key\":\"z\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\",\"id\":\"alice@example.com\"}]}"
 	rec := post(gw, "/v1/chat/completions", body)
@@ -120,7 +132,11 @@ func TestCSAAuditRequiredFailsClosedOnWriteFailure(t *testing.T) {
 
 	alReq, _ := audit.NewLogger(failingWriter{}, nil, true)
 	cfg := newTestConfig(up.URL, up.URL)
-	gw := NewWithAudit(cfg, func() *redact.Pipeline { p := redact.NewPipeline(cfg.RedactionTimeout, nil, nil); p.SetNERRequired(false); return p }(), nil, metrics.New(), nil, alReq)
+	gw := NewWithAudit(cfg, func() *redact.Pipeline {
+		p := redact.NewPipeline(cfg.RedactionTimeout, nil, nil)
+		p.SetNERRequired(false)
+		return p
+	}(), nil, metrics.New(), nil, alReq)
 	rec := post(gw, "/v1/chat/completions", "{\"model\":\"gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("audit_required=true with failing sink: expected 503, got %d: %s", rec.Code, rec.Body.String())
@@ -138,7 +154,11 @@ func TestCSAAuditRequiredFailsClosedOnWriteFailure(t *testing.T) {
 
 	// audit_required=false degrades gracefully.
 	alOpt, _ := audit.NewLogger(failingWriter{}, nil, false)
-	gw2 := NewWithAudit(cfg, func() *redact.Pipeline { p := redact.NewPipeline(cfg.RedactionTimeout, nil, nil); p.SetNERRequired(false); return p }(), nil, metrics.New(), nil, alOpt)
+	gw2 := NewWithAudit(cfg, func() *redact.Pipeline {
+		p := redact.NewPipeline(cfg.RedactionTimeout, nil, nil)
+		p.SetNERRequired(false)
+		return p
+	}(), nil, metrics.New(), nil, alOpt)
 	rec = post(gw2, "/v1/chat/completions", "{\"model\":\"gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "UPSTREAM_BODY_MARKER") {
 		t.Fatalf("audit_required=false should degrade gracefully, got %d: %s", rec.Code, rec.Body.String())
@@ -154,7 +174,11 @@ func TestCSAAuditRequiredStreamingPreflightAndSuccessPath(t *testing.T) {
 	cfg := newTestConfig(sseUp.URL, sseUp.URL)
 
 	alReq, _ := audit.NewLogger(failingWriter{}, nil, true)
-	gw := NewWithAudit(cfg, func() *redact.Pipeline { p := redact.NewPipeline(cfg.RedactionTimeout, nil, nil); p.SetNERRequired(false); return p }(), nil, metrics.New(), nil, alReq)
+	gw := NewWithAudit(cfg, func() *redact.Pipeline {
+		p := redact.NewPipeline(cfg.RedactionTimeout, nil, nil)
+		p.SetNERRequired(false)
+		return p
+	}(), nil, metrics.New(), nil, alReq)
 	rec := post(gw, "/v1/chat/completions", "{\"model\":\"gpt-4o\",\"stream\":true,\"messages\":[]}")
 	if rec.Code != http.StatusServiceUnavailable || strings.Contains(rec.Body.String(), "STREAM_MARKER") {
 		t.Fatalf("SSE with failing required audit must 503 before streaming, got %d: %s", rec.Code, rec.Body.String())
@@ -162,7 +186,11 @@ func TestCSAAuditRequiredStreamingPreflightAndSuccessPath(t *testing.T) {
 
 	var auditBuf bytes.Buffer
 	alOK, _ := audit.NewLogger(&auditBuf, nil, true)
-	gwOK := NewWithAudit(cfg, func() *redact.Pipeline { p := redact.NewPipeline(cfg.RedactionTimeout, nil, nil); p.SetNERRequired(false); return p }(), nil, metrics.New(), nil, alOK)
+	gwOK := NewWithAudit(cfg, func() *redact.Pipeline {
+		p := redact.NewPipeline(cfg.RedactionTimeout, nil, nil)
+		p.SetNERRequired(false)
+		return p
+	}(), nil, metrics.New(), nil, alOK)
 	rec = post(gwOK, "/v1/chat/completions", "{\"model\":\"gpt-4o\",\"stream\":true,\"messages\":[]}")
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "STREAM_MARKER") || !strings.Contains(rec.Body.String(), "[DONE]") {
 		t.Fatalf("SSE with healthy required audit must stream, got %d: %s", rec.Code, rec.Body.String())
@@ -178,7 +206,11 @@ func TestCSAShortSignatureJWTBlocked(t *testing.T) {
 	up := echoUpstream(&calls, &last)
 	defer up.Close()
 	cfg := newTestConfig(up.URL, up.URL)
-	gw := New(cfg, func() *redact.Pipeline { p := redact.NewPipeline(cfg.RedactionTimeout, nil, nil); p.SetNERRequired(false); return p }(), nil, metrics.New(), nil)
+	gw := New(cfg, func() *redact.Pipeline {
+		p := redact.NewPipeline(cfg.RedactionTimeout, nil, nil)
+		p.SetNERRequired(false)
+		return p
+	}(), nil, metrics.New(), nil)
 
 	jwt := "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.abc"
 	rec := post(gw, "/v1/chat/completions", "{\"model\":\"gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":\"tok "+jwt+"\"}]}")

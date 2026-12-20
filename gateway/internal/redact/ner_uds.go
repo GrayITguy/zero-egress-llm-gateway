@@ -3,6 +3,7 @@ package redact
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,23 +33,64 @@ var (
 	ErrNERInvalidScore            = errors.New("ner span has invalid confidence score")
 	ErrNERSpanOverlapsPlaceholder = errors.New("ner span overlaps existing placeholder or spoof-escape token")
 	ErrNERInvalidEngineID         = errors.New("ner sidecar returned missing or invalid engine identifier")
-	ErrNEREngineNotVerifiedML     = errors.New("ner sidecar engine is not a verified ML engine (required by policy)")
+	ErrNEREngineNotVerifiedML     = errors.New("ner sidecar engine is not in exact verified ML engine allowlist (required by policy)")
+	ErrNERInvalidModelSHA256      = errors.New("ner sidecar returned invalid model_sha256 digest")
+	ErrNERModelSHA256Mismatch     = errors.New("ner sidecar model_sha256 does not match pinned expected weights digest")
 )
 
 // reEngineID is the strict bounded ASCII schema for sidecar engine identifiers.
 var reEngineID = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 
-// IsVerifiedMLEngine reports whether engine identifies a verified ML inference engine.
-// Only "onnx-*" identifiers qualify; the PR #5 scaffold engine "baseline-pure-go-v0.1"
-// and any stub/test/empty identifier do NOT satisfy ner_required: true.
+// reSHA256Hex is the strict 64-char lowercase hex schema for model_sha256.
+var reSHA256Hex = regexp.MustCompile("^[0-9a-f]{64}$")
+
+// IsVerifiedMLEngine reports whether engine matches the default exact verified ML engine ID.
+// CSA Carry-Forward #1: loose "onnx-*" prefix matching is no longer accepted.
 func IsVerifiedMLEngine(engine string) bool {
-	return strings.HasPrefix(engine, "onnx-") && len(engine) > len("onnx-") && reEngineID.MatchString(engine)
+	return IsAllowedMLEngine(engine, []string{config.DefaultNERAllowedEngine})
+}
+
+// IsAllowedMLEngine checks engine against an exact allowlist of verified ML engine IDs.
+func IsAllowedMLEngine(engine string, allowlist []string) bool {
+	if !reEngineID.MatchString(engine) {
+		return false
+	}
+	if len(allowlist) == 0 {
+		allowlist = []string{config.DefaultNERAllowedEngine}
+	}
+	for _, allowed := range allowlist {
+		if engine == allowed {
+			return true
+		}
+	}
+	return false
+}
+
+// VerifyModelSHA256Match performs strict 64-char lowercase hex validation and constant-time comparison.
+func VerifyModelSHA256Match(actual, expected string) bool {
+	normExp := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(expected)), "sha256:")
+	if !reSHA256Hex.MatchString(actual) || !reSHA256Hex.MatchString(normExp) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(actual), []byte(normExp)) == 1
+}
+
+// NERMetadata holds the verified sidecar identity reported on each batch response.
+type NERMetadata struct {
+	Engine      string
+	ModelSHA256 string
 }
 
 // EngineReporter is optionally implemented by BatchNERDetector implementations that
 // report the sidecar's active engine identifier for each batch.
 type EngineReporter interface {
 	DetectBatchWithEngine(ctx context.Context, texts []string) ([][]Span, string, error)
+}
+
+// EngineMetadataReporter is implemented by BatchNERDetector implementations that
+// report both the exact engine identifier and the verified model_sha256 digest.
+type EngineMetadataReporter interface {
+	DetectBatchWithMeta(ctx context.Context, texts []string) ([][]Span, NERMetadata, error)
 }
 
 // canonicalTier2Allowlist is the closed set of Tier 2 NER entity types aligned with
@@ -79,8 +121,9 @@ type NERSegmentInput struct {
 
 // NERBatchResponse is the JSON wire payload returned by the NER sidecar.
 type NERBatchResponse struct {
-	Engine  string             `json:"engine"`
-	Results []NERSegmentResult `json:"results"`
+	Engine      string             `json:"engine"`
+	ModelSHA256 string             `json:"model_sha256,omitempty"`
+	Results     []NERSegmentResult `json:"results"`
 }
 
 // NERSegmentResult holds the untrusted spans detected for one segment.
@@ -211,8 +254,14 @@ func (c *UDSNERClient) DetectBatch(ctx context.Context, texts []string) ([][]Spa
 
 // DetectBatchWithEngine performs the batched RPC and returns the validated sidecar engine id.
 func (c *UDSNERClient) DetectBatchWithEngine(ctx context.Context, texts []string) ([][]Span, string, error) {
+	spans, meta, err := c.DetectBatchWithMeta(ctx, texts)
+	return spans, meta.Engine, err
+}
+
+// DetectBatchWithMeta performs the batched RPC and returns the validated sidecar engine id and model_sha256.
+func (c *UDSNERClient) DetectBatchWithMeta(ctx context.Context, texts []string) ([][]Span, NERMetadata, error) {
 	if len(texts) == 0 {
-		return nil, "", nil
+		return nil, NERMetadata{}, nil
 	}
 
 	reqBody := NERBatchRequest{
@@ -224,10 +273,10 @@ func (c *UDSNERClient) DetectBatchWithEngine(ctx context.Context, texts []string
 
 	payload, err := json.Marshal(reqBody)
 	if err != nil {
-		return nil, "", fmt.Errorf("marshal ner batch request: %w", err)
+		return nil, NERMetadata{}, fmt.Errorf("marshal ner batch request: %w", err)
 	}
 	if int64(len(payload)) > c.maxRequestBytes {
-		return nil, "", fmt.Errorf("%w: %d > %d", ErrNERRequestTooLarge, len(payload), c.maxRequestBytes)
+		return nil, NERMetadata{}, fmt.Errorf("%w: %d > %d", ErrNERRequestTooLarge, len(payload), c.maxRequestBytes)
 	}
 
 	// Single end-to-end deadline covering connect + write + read.
@@ -236,7 +285,7 @@ func (c *UDSNERClient) DetectBatchWithEngine(ctx context.Context, texts []string
 
 	httpReq, err := http.NewRequestWithContext(rctx, http.MethodPost, nerBatchEndpointURL, bytes.NewReader(payload))
 	if err != nil {
-		return nil, "", fmt.Errorf("construct ner request: %w", err)
+		return nil, NERMetadata{}, fmt.Errorf("construct ner request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json")
@@ -244,48 +293,51 @@ func (c *UDSNERClient) DetectBatchWithEngine(ctx context.Context, texts []string
 
 	resp, err := c.client.Do(httpReq)
 	if err != nil {
-		return nil, "", fmt.Errorf("ner uds rpc failed: %w", err)
+		return nil, NERMetadata{}, fmt.Errorf("ner uds rpc failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	// Enforce strict response byte cap.
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, c.maxResponseBytes+1))
 	if err != nil {
-		return nil, "", fmt.Errorf("read ner response: %w", err)
+		return nil, NERMetadata{}, fmt.Errorf("read ner response: %w", err)
 	}
 	if int64(len(raw)) > c.maxResponseBytes {
-		return nil, "", fmt.Errorf("%w: exceeded %d bytes", ErrNERResponseTooLarge, c.maxResponseBytes)
+		return nil, NERMetadata{}, fmt.Errorf("%w: exceeded %d bytes", ErrNERResponseTooLarge, c.maxResponseBytes)
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, "", fmt.Errorf("%w: status=%d", ErrNERUnexpectedStatus, resp.StatusCode)
+		return nil, NERMetadata{}, fmt.Errorf("%w: status=%d", ErrNERUnexpectedStatus, resp.StatusCode)
 	}
 
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var parsed NERBatchResponse
 	if err := dec.Decode(&parsed); err != nil {
-		return nil, "", fmt.Errorf("%w: %v", ErrNERMalformedResponse, err)
+		return nil, NERMetadata{}, fmt.Errorf("%w: %v", ErrNERMalformedResponse, err)
 	}
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		return nil, "", fmt.Errorf("%w: trailing data", ErrNERMalformedResponse)
+		return nil, NERMetadata{}, fmt.Errorf("%w: trailing data", ErrNERMalformedResponse)
 	}
 
 	if !reEngineID.MatchString(parsed.Engine) {
-		return nil, "", fmt.Errorf("%w: engine id must match strict ASCII schema", ErrNERInvalidEngineID)
+		return nil, NERMetadata{}, fmt.Errorf("%w: engine id must match strict ASCII schema", ErrNERInvalidEngineID)
+	}
+	if parsed.ModelSHA256 != "" && !reSHA256Hex.MatchString(parsed.ModelSHA256) {
+		return nil, NERMetadata{}, fmt.Errorf("%w: model_sha256 must be 64 lowercase hex chars", ErrNERInvalidModelSHA256)
 	}
 	if len(parsed.Results) != len(texts) {
-		return nil, "", fmt.Errorf("%w: expected %d results, got %d", ErrNERMalformedResponse, len(texts), len(parsed.Results))
+		return nil, NERMetadata{}, fmt.Errorf("%w: expected %d results, got %d", ErrNERMalformedResponse, len(texts), len(parsed.Results))
 	}
 
 	seen := make([]bool, len(texts))
 	out := make([][]Span, len(texts))
 	for _, segRes := range parsed.Results {
 		if segRes.ID < 0 || segRes.ID >= len(texts) {
-			return nil, "", fmt.Errorf("%w: invalid segment id %d", ErrNERMalformedResponse, segRes.ID)
+			return nil, NERMetadata{}, fmt.Errorf("%w: invalid segment id %d", ErrNERMalformedResponse, segRes.ID)
 		}
 		if seen[segRes.ID] {
-			return nil, "", fmt.Errorf("%w: duplicate segment id %d", ErrNERMalformedResponse, segRes.ID)
+			return nil, NERMetadata{}, fmt.Errorf("%w: duplicate segment id %d", ErrNERMalformedResponse, segRes.ID)
 		}
 		seen[segRes.ID] = true
 
@@ -297,12 +349,12 @@ func (c *UDSNERClient) DetectBatchWithEngine(ctx context.Context, texts []string
 			c.maxSpansPerSegment,
 		)
 		if err != nil {
-			return nil, "", err
+			return nil, NERMetadata{}, err
 		}
 		out[segRes.ID] = validated
 	}
 
-	return out, parsed.Engine, nil
+	return out, NERMetadata{Engine: parsed.Engine, ModelSHA256: parsed.ModelSHA256}, nil
 }
 
 // ValidateNERSpans strictly validates untrusted spans returned by the NER sidecar

@@ -66,7 +66,10 @@ ner:
   max_request_bytes: 262144   # 256 KiB
   max_response_bytes: 262144  # 256 KiB
   max_spans_per_segment: 512
-  min_confidence: 0.70
+  min_confidence: 0.40
+  allowed_engines:
+    - "onnx-gliner-small-v2.1-int8"
+  expected_model_sha256: "c76c90920547fd937aaf505e7f2de5ec73168bf1c25abbb55a298104cb061400"
   # Operator-verified static system prompt prefixes/hashes (KV-cache safe).
   # NEVER skips user, assistant, or tool/function messages even if they match these bytes.
   static_system_prefixes: []

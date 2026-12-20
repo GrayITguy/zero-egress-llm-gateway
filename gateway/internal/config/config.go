@@ -16,17 +16,19 @@ import (
 )
 
 const (
-	MinPerRequestVaultTTL  = 1 * time.Second
-	MaxPerRequestVaultTTL  = 120 * time.Second // Hard cap per CSA vault_max_ttl_seconds: 120
-	MinSessionTTL          = 15 * time.Minute  // CSA session_ttl_min_minutes: 15 (absolute, non-sliding)
-	MaxSessionTTL          = 60 * time.Minute  // CSA session_ttl_max_minutes: 60 (absolute, non-sliding)
-	DefaultMaxSSELineBytes       = 1 << 20                // 1 MiB
-	DefaultNERTimeout            = 150 * time.Millisecond // End-to-end connect + write + read deadline
-	MaxNERTimeout                = 2 * time.Second        // Hard upper bound for NER RPC deadline
-	DefaultNERMaxRequestBytes    = 256 << 10              // 256 KiB max UDS request body
-	DefaultNERMaxResponseBytes   = 256 << 10              // 256 KiB max UDS response body
-	DefaultNERMaxSpansPerSegment = 512                    // Max spans accepted per segment
-	DefaultNERMinConfidence      = 0.70                   // Default NER confidence threshold
+	MinPerRequestVaultTTL         = 1 * time.Second
+	MaxPerRequestVaultTTL         = 120 * time.Second                                                  // Hard cap per CSA vault_max_ttl_seconds: 120
+	MinSessionTTL                 = 15 * time.Minute                                                   // CSA session_ttl_min_minutes: 15 (absolute, non-sliding)
+	MaxSessionTTL                 = 60 * time.Minute                                                   // CSA session_ttl_max_minutes: 60 (absolute, non-sliding)
+	DefaultMaxSSELineBytes        = 1 << 20                                                            // 1 MiB
+	DefaultNERTimeout             = 150 * time.Millisecond                                             // End-to-end connect + write + read deadline
+	MaxNERTimeout                 = 2 * time.Second                                                    // Hard upper bound for NER RPC deadline
+	DefaultNERMaxRequestBytes     = 256 << 10                                                          // 256 KiB max UDS request body
+	DefaultNERMaxResponseBytes    = 256 << 10                                                          // 256 KiB max UDS response body
+	DefaultNERMaxSpansPerSegment  = 512                                                                // Max spans accepted per segment
+	DefaultNERMinConfidence       = 0.40                                                               // Default NER confidence threshold (aligned with hipaa-strict & ML Eval)
+	DefaultNERExpectedModelSHA256 = "c76c90920547fd937aaf505e7f2de5ec73168bf1c25abbb55a298104cb061400" // Pinned gliner_small-v2.1 model_int8.onnx
+	DefaultNERAllowedEngine       = "onnx-gliner-small-v2.1-int8"
 )
 
 // PlaceholderFormat identifies the canonical reversible placeholder syntax.
@@ -59,19 +61,23 @@ type NERConfig struct {
 	AllowedEntityTypes   []string      `yaml:"allowed_entity_types"`
 	StaticSystemPrefixes []string      `yaml:"static_system_prefixes"`
 	StaticSystemSHA256s  []string      `yaml:"static_system_sha256s"`
+	AllowedEngines       []string      `yaml:"allowed_engines"`
+	ExpectedModelSHA256  string        `yaml:"expected_model_sha256"`
 }
 
 // DefaultNERConfig returns production-safe defaults for the Tier 2 NER sidecar client.
 func DefaultNERConfig() NERConfig {
 	return NERConfig{
-		Enabled:            false,
-		Required:           nil, // inherit from policy profile (true for hipaa-strict)
-		SocketPath:         "",
-		Timeout:            DefaultNERTimeout,
-		MaxRequestBytes:    DefaultNERMaxRequestBytes,
-		MaxResponseBytes:   DefaultNERMaxResponseBytes,
-		MaxSpansPerSegment: DefaultNERMaxSpansPerSegment,
-		MinConfidence:      DefaultNERMinConfidence,
+		Enabled:             false,
+		Required:            nil, // inherit from policy profile (true for hipaa-strict)
+		SocketPath:          "",
+		Timeout:             DefaultNERTimeout,
+		MaxRequestBytes:     DefaultNERMaxRequestBytes,
+		MaxResponseBytes:    DefaultNERMaxResponseBytes,
+		MaxSpansPerSegment:  DefaultNERMaxSpansPerSegment,
+		MinConfidence:       DefaultNERMinConfidence,
+		AllowedEngines:      []string{DefaultNERAllowedEngine},
+		ExpectedModelSHA256: DefaultNERExpectedModelSHA256,
 	}
 }
 
@@ -358,6 +364,19 @@ func applyEnv(cfg *Config) error {
 		}
 		cfg.NER.MinConfidence = f
 	}
+	if v := strings.TrimSpace(os.Getenv("GATEWAY_NER_EXPECTED_MODEL_SHA256")); v != "" {
+		cfg.NER.ExpectedModelSHA256 = v
+	}
+	if v := strings.TrimSpace(os.Getenv("GATEWAY_NER_ALLOWED_ENGINES")); v != "" {
+		parts := strings.Split(v, ",")
+		var out []string
+		for _, part := range parts {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		cfg.NER.AllowedEngines = out
+	}
 	return nil
 }
 
@@ -470,6 +489,16 @@ func (c *Config) validateNER() error {
 	}
 	if math.IsNaN(c.NER.MinConfidence) || math.IsInf(c.NER.MinConfidence, 0) || c.NER.MinConfidence < 0 || c.NER.MinConfidence > 1 {
 		return fmt.Errorf("ner.min_confidence must be in [0, 1] (got %v)", c.NER.MinConfidence)
+	}
+	if strings.TrimSpace(c.NER.ExpectedModelSHA256) != "" {
+		clean := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(c.NER.ExpectedModelSHA256)), "sha256:")
+		if len(clean) != 64 {
+			return fmt.Errorf("invalid ner.expected_model_sha256 %q: expected 64 hex chars", c.NER.ExpectedModelSHA256)
+		}
+		if _, err := hex.DecodeString(clean); err != nil {
+			return fmt.Errorf("invalid ner.expected_model_sha256 %q: %w", c.NER.ExpectedModelSHA256, err)
+		}
+		c.NER.ExpectedModelSHA256 = clean
 	}
 	for _, h := range c.NER.StaticSystemSHA256s {
 		clean := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(h)), "sha256:")
