@@ -1,0 +1,2 @@
+# Public HuggingFace tokenizer.json SHA-256 constant in f20172d (gitleaks generic-api-key false positive), fixed inline in 420c417.
+f20172dfa9e29a8491646d8dba04371a799825dc:gateway/internal/ner/tokenizer.go:generic-api-key:25
