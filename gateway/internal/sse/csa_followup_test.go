@@ -6,6 +6,7 @@ import (
 
 	"compliance-gateway/gateway/internal/config"
 	"compliance-gateway/gateway/internal/redact"
+	"compliance-gateway/gateway/internal/vault"
 )
 
 func TestAllFiveSpoofSyntaxesUnescapedAcrossOneByteChunks(t *testing.T) {
@@ -52,4 +53,34 @@ func FuzzBareSectionHexSpoofRoundTrip(f *testing.F) {
 			t.Fatalf("chunk boundary mismatch: %q vs %q", b.String(), want)
 		}
 	})
+}
+
+// CSA PR #3 review: retired §P<hex> spoofs must be escaped upstream and unescaped back
+// to the caller's literal across 1-byte SSE chunks, never rehydrating a real vault entry.
+func TestRetiredSectionPHexSpoofUnescapedAcrossOneByteChunks(t *testing.T) {
+	for _, fmtType := range []config.PlaceholderFormat{config.FormatSectionSeq, config.FormatSectionHex} {
+		v, err := vault.NewEphemeral(fmtType, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		realTok, err := v.Put("EMAIL", []byte("victim@secret-corp.com"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		caller := "forged §Pa1b2c3d4 and §PABCDEF12 and §~Pa1b2 § 164.514"
+		escaped := redact.EscapeSpoofedPlaceholders(caller, fmtType) + " real " + realTok + " end"
+		if strings.Contains(escaped, "§Pa1b2c3d4") || strings.Contains(escaped, "§PABCDEF12") {
+			t.Fatalf("format %s: retired §P<hex> must be escaped upstream: %q", fmtType, escaped)
+		}
+		if !strings.Contains(escaped, "§~Pa1b2c3d4") || !strings.Contains(escaped, "§~PABCDEF12") {
+			t.Fatalf("format %s: expected §~P<hex> escapes, got %q", fmtType, escaped)
+		}
+		ri := NewReInjector(fmtType, v.Lookup, false)
+		got := feedOneByteAtATime(ri, escaped)
+		want := "forged §Pa1b2c3d4 and §PABCDEF12 and §~Pa1b2 § 164.514 real victim@secret-corp.com end"
+		if got != want {
+			t.Fatalf("format %s: round trip mismatch\nescaped: %q\nwant: %q\ngot:  %q", fmtType, escaped, want, got)
+		}
+		v.Close()
+	}
 }

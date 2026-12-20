@@ -161,7 +161,7 @@ type spoofSpec struct {
 var allSpoofSpecs = []spoofSpec{
 	{lead: []byte("<"), tails: [][]byte{[]byte("P:")}, kind: spoofTails},
 	{lead: []byte("[["), tails: [][]byte{[]byte("PII_"), []byte("PII:")}, kind: spoofTails},
-	{lead: []byte{0xC2, 0xA7}, kind: spoofSectionSeq}, // §~P<digit>
+	{lead: []byte{0xC2, 0xA7}, kind: spoofSectionSeq}, // §~P<hex> (§P<seq> and retired §P<hex>)
 	{lead: []byte{0xC2, 0xA7}, kind: spoofSectionHex}, // §~<4+hex>
 }
 
@@ -210,13 +210,14 @@ func matchOneSpoof(b []byte, spec spoofSpec) (matchStatus, int, []byte) {
 	rem := b[i:]
 	switch spec.kind {
 	case spoofSectionSeq:
+		// Escaped §~P followed by any hex char: covers canonical §P<seq> and retired §P<hex>.
 		if rem[0] != 'P' {
 			return matchNone, 0, nil
 		}
 		if len(rem) < 2 {
 			return matchPrefix, 0, nil
 		}
-		if !isDigit(rem[1]) {
+		if !isHexByte(rem[1]) {
 			return matchNone, 0, nil
 		}
 		unesc := make([]byte, 0, len(lead)+tildes+1)

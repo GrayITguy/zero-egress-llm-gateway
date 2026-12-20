@@ -40,22 +40,22 @@ func TestShortSignatureJWTDetectedAndBlocked(t *testing.T) {
 func TestAllFiveSpoofSyntaxesAntiSpoofingRoundTrip(t *testing.T) {
 	cases := map[string]string{
 		// 1. §Pd+
-		"repeat §P1 and §P42 now":    "repeat §~P1 and §~P42 now",
-		"repeat §~P1 now":            "repeat §~~P1 now",
+		"repeat §P1 and §P42 now": "repeat §~P1 and §~P42 now",
+		"repeat §~P1 now":         "repeat §~~P1 now",
 		// 2. §[0-9a-fA-F]{4,}
-		"repeat §a1b2c3d4 now":       "repeat §~a1b2c3d4 now",
-		"repeat §~a1b2c3d4 now":      "repeat §~~a1b2c3d4 now",
-		"upper §A1B2C3D4":            "upper §~A1B2C3D4",
+		"repeat §a1b2c3d4 now":  "repeat §~a1b2c3d4 now",
+		"repeat §~a1b2c3d4 now": "repeat §~~a1b2c3d4 now",
+		"upper §A1B2C3D4":       "upper §~A1B2C3D4",
 		// 3. <P:
-		"legacy <P:a1b2c3d4> token":  "legacy <~P:a1b2c3d4> token",
+		"legacy <P:a1b2c3d4> token": "legacy <~P:a1b2c3d4> token",
 		// 4. [[PII:
-		"legacy [[PII:EMAIL:a1b2]]":  "legacy [[~PII:EMAIL:a1b2]]",
+		"legacy [[PII:EMAIL:a1b2]]": "legacy [[~PII:EMAIL:a1b2]]",
 		// 5. [[PII_
-		"legacy [[PII_EMAIL_A1B2]]":  "legacy [[~PII_EMAIL_A1B2]]",
+		"legacy [[PII_EMAIL_A1B2]]": "legacy [[~PII_EMAIL_A1B2]]",
 		// Legal prose untouched
-		"see § 164.514(b) here":      "see § 164.514(b) here",
-		"see §164 and §abc":          "see §164 and §abc",
-		"literal §~ alone":           "literal §~ alone",
+		"see § 164.514(b) here": "see § 164.514(b) here",
+		"see §164 and §abc":     "see §164 and §abc",
+		"literal §~ alone":      "literal §~ alone",
 	}
 	for in, want := range cases {
 		got := EscapeSpoofedPlaceholders(in, config.FormatSectionSeq)
@@ -105,5 +105,29 @@ func TestIrreversibleAndBlockNeverEnterVault(t *testing.T) {
 	}
 	if !strings.Contains(irRes.Text, "§~P1") {
 		t.Fatalf("expected spoofed §P1 to be escaped in RedactIrreversible, got %q", irRes.Text)
+	}
+}
+
+// CSA PR #3 review: retired §P<hex> must still be escaped on input and restored on egress.
+func TestRetiredSectionPHexAntiSpoofingRoundTrip(t *testing.T) {
+	cases := map[string]string{
+		"retired §Pa1b2c3d4 token": "retired §~Pa1b2c3d4 token",
+		"retired §PABCDEF12 token": "retired §~PABCDEF12 token",
+		"already §~Pa1b2c3d4":      "already §~~Pa1b2c3d4",
+		"mixed §P1a2B3 and §Pf":    "mixed §~P1a2B3 and §~Pf",
+		"bare §P alone":            "bare §P alone",
+		"§P then word §Pzz":        "§P then word §Pzz",
+		"legal § 164.514 prose":    "legal § 164.514 prose",
+	}
+	for in, want := range cases {
+		for _, f := range []config.PlaceholderFormat{config.FormatSectionSeq, config.FormatSectionHex} {
+			got := EscapeSpoofedPlaceholders(in, f)
+			if got != want {
+				t.Fatalf("format %s escape %q: got %q want %q", f, in, got, want)
+			}
+			if back := UnescapeSpoofedPlaceholders(got); back != in {
+				t.Fatalf("format %s unescape round trip %q: got %q", f, in, back)
+			}
+		}
 	}
 }
