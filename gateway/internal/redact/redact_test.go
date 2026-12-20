@@ -64,7 +64,7 @@ func TestChecksums(t *testing.T) {
 
 func TestIrreversibleNeverStoredInVault(t *testing.T) {
 	p := NewPipeline(250*time.Millisecond, nil, nil)
-	v, err := vault.NewEphemeral(config.FormatAngle, 100)
+	v, err := vault.NewEphemeral(config.FormatSectionSeq, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func TestCredentialsTriggerPolicyBlock(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			v, _ := vault.NewEphemeral(config.FormatAngle, 100)
+			v, _ := vault.NewEphemeral(config.FormatSectionSeq, 100)
 			defer v.Close()
 			_, err := p.Redact(context.Background(), "default", tc.input, v)
 			if !errors.Is(err, ErrBlocked) {
@@ -141,7 +141,7 @@ func TestReversibleHealthcarePIIAndNewTier1Detectors(t *testing.T) {
 		},
 	}
 	p := NewPipeline(250*time.Millisecond, dicts, nil)
-	v, err := vault.NewEphemeral(config.FormatBracket, 100)
+	v, err := vault.NewEphemeral(config.FormatSectionSeq, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,14 +157,14 @@ func TestReversibleHealthcarePIIAndNewTier1Detectors(t *testing.T) {
 			t.Fatalf("expected %q to be redacted, got %q", raw, res.Text)
 		}
 	}
-	if !strings.Contains(res.Text, "[[PII_EXACT_LITERAL_") {
+	if !strings.Contains(res.Text, "§P1") {
 		t.Fatalf("expected EXACT_LITERAL placeholder in %q", res.Text)
 	}
 }
 
 func TestAllowedICD10AndCPTPassThroughUntouched(t *testing.T) {
 	p := NewPipeline(250*time.Millisecond, nil, nil)
-	v, err := vault.NewEphemeral(config.FormatAngle, 100)
+	v, err := vault.NewEphemeral(config.FormatSectionSeq, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,9 +182,9 @@ func TestAllowedICD10AndCPTPassThroughUntouched(t *testing.T) {
 
 func TestAntiSpoofingEscapeAllFormats(t *testing.T) {
 	// Even when angle is active, bracket and section syntaxes are ALSO escaped on input!
-	in := "forged <P:deadbeef> and [[PII_EMAIL_DEADBEEF]] and [[PII:SSN_deadbeef]] and §Pdeadbeef"
-	got := EscapeSpoofedPlaceholders(in, config.FormatAngle)
-	want := "forged <~P:deadbeef> and [[~PII_EMAIL_DEADBEEF]] and [[~PII:SSN_deadbeef]] and §~Pdeadbeef"
+	in := "forged <P:deadbeef> and [[PII_EMAIL_DEADBEEF]] and [[PII:SSN_deadbeef]] and §P1 and §deadbeef"
+	got := EscapeSpoofedPlaceholders(in, config.FormatSectionSeq)
+	want := "forged <~P:deadbeef> and [[~PII_EMAIL_DEADBEEF]] and [[~PII:SSN_deadbeef]] and §~P1 and §~deadbeef"
 	if got != want {
 		t.Fatalf("all-syntax escape mismatch:\n got: %q\nwant: %q", got, want)
 	}
@@ -194,7 +194,7 @@ func TestAntiSpoofingEscapeAllFormats(t *testing.T) {
 }
 
 func TestFailClosedOnErrorTimeoutAndPanic(t *testing.T) {
-	v, _ := vault.NewEphemeral(config.FormatAngle, 100)
+	v, _ := vault.NewEphemeral(config.FormatSectionSeq, 100)
 	defer v.Close()
 
 	pErr := NewPipeline(250*time.Millisecond, nil, nil)

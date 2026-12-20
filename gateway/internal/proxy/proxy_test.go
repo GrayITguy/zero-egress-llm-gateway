@@ -31,7 +31,7 @@ func newTestConfig(openAIURL, anthropicURL string) *config.Config {
 	if anthropicURL != "" {
 		cfg.AnthropicUpstreamURL = anthropicURL
 	}
-	cfg.PlaceholderFormat = config.FormatAngle
+	cfg.PlaceholderFormat = config.FormatSectionSeq
 	return cfg
 }
 
@@ -330,9 +330,9 @@ func TestSSEHardeningAndAllProviderEOFFlush(t *testing.T) {
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
 			if r.URL.Path == "/v1/messages" {
-				_, _ = io.WriteString(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"tail <P:12\"}}\n\n")
+				_, _ = io.WriteString(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"tail §P1\"}}\n\n")
 			} else {
-				_, _ = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"tail <P:12\"}\n\n")
+				_, _ = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"tail §P1\"}\n\n")
 			}
 		}))
 		defer up.Close()
@@ -344,8 +344,8 @@ func TestSSEHardeningAndAllProviderEOFFlush(t *testing.T) {
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"m","stream":true,"messages":[]}`))
 			gw.Handler().ServeHTTP(rec, req)
-			if !strings.Contains(rec.Body.String(), "<P:12") {
-				t.Fatalf("expected EOF tail flush for %s to emit held tail '<P:12', got %s", path, rec.Body.String())
+			if !strings.Contains(rec.Body.String(), "§P1") {
+				t.Fatalf("expected EOF tail flush for %s to emit held tail '§P1', got %s", path, rec.Body.String())
 			}
 		}
 	})
@@ -361,6 +361,8 @@ func TestTenantAuthAdminMetricsAndPanicRecovery(t *testing.T) {
 
 	cfg := newTestConfig(up.URL, up.URL)
 	cfg.AdminBearerToken = "admin-secret-token"
+	cfg.VaultLifecycle = config.VaultLifecycleSession
+	cfg.PlaceholderFormat = config.FormatSectionHex
 	cfg.TenantAPIKeys = map[string]string{"key-acme": "acme"}
 	sessions := vault.NewSessionManager(cfg.PlaceholderFormat, cfg.SessionTTL, 10, 100, nil)
 	defer sessions.Shutdown()

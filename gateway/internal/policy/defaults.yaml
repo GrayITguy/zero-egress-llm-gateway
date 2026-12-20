@@ -14,7 +14,7 @@ description: >
 invariants:
   pipeline_order: ["pre_scan_escape", "normalize", "tier1_deterministic", "tier2_ner", "compress", "upstream", "stream_rehydrate", "zeroize"]
   pipeline_order_notes:
-    pre_scan_escape: "Neutralize caller-supplied text that imitates placeholder syntax (e.g. '[[PII:' or '[[/PII') by escaping it before detection, so a prompt injection cannot forge or close a placeholder."
+    pre_scan_escape: "Mandatory all-syntax inbound anti-spoofing (gateway/internal/redact/spoof.go), applied to every inbound string field before detection: escape caller-supplied text matching any placeholder syntax so a prompt injection cannot forge a placeholder. See placeholder_policy.per_request.conditions.all_syntax_anti_spoofing."
     normalize: "Unicode NFKC, strip zero-width and bidi control chars, fold full-width digits, and de-obfuscate common separators (e.g. SSN written with spaces or dots) on a shadow copy used for detection; offsets map back to the original."
     tier1_deterministic: "Regex + checksum validators (Luhn, ABA routing, NPI, DEA, IBAN mod-97) + customer exact-literal dictionary (Aho-Corasick)."
     tier2_ner: "Local in-process NER model for names, dates, addresses, facilities. Runs only on text not already covered by a Tier 1 span; overlapping spans merge with the stricter action winning."
@@ -23,20 +23,33 @@ invariants:
     stream_rehydrate: "Restore reversible placeholders in the response, including placeholders split across streaming chunks (hold back a bounded tail up to max_placeholder_bytes)."
     zeroize: "Overwrite and release the per-request RAM vault mapping; also runs on error, timeout, client disconnect and panic recovery."
 
-  placeholder_format: "[[PII:<ENTITY>_<HMAC8>]]"
-  placeholder_regex: '\[\[PII:([A-Z][A-Z0-9_]*?)_([0-9a-f]{8})\]\]'
+  # -------------------------------------------------------------------------
+  # LOCKED canonical placeholder & vault policy (CTO decision, branch feat/placeholder-p1-lock).
+  # Default per_request mode uses sequential section placeholders; opt-in session
+  # (multi-turn) mode MUST use random 8-hex section placeholders. Details and the
+  # hard security conditions are in placeholder_policy below.
+  # -------------------------------------------------------------------------
+  placeholder_format: "§P<seq>"          # default, vault_lifecycle: per_request (e.g. §P1, §P2, ...)
+  placeholder_regex: '§P([0-9]+)'
+  placeholder_format_session: "§<8hex>"  # opt-in, vault_lifecycle: session (e.g. §a7f3c910)
+  placeholder_regex_session: '§([0-9a-f]{8})'
   placeholder_notes: >
-    <ENTITY> is the entity type name (may contain underscores). <HMAC8> is the first 8 lowercase hex
-    characters of HMAC-SHA-256(per_request_placeholder_key, tenant_id || request_id || ENTITY || normalized_value).
-    The per-request key is random, held only in RAM, and destroyed at zeroize, so the same value gets the
-    same placeholder WITHIN one request (relationships preserved) but placeholders cannot be correlated or
-    brute-forced across requests or tenants.
+    per_request (default): §P<seq> is a per-request sequential counter starting at §P1. The same
+    normalized value gets the same placeholder WITHIN one request (relationships preserved). The
+    sequence carries no information about the value, and the mapping exists only in the single-request
+    RAM vault, so sequential numbering is safe only under the four hard conditions in
+    placeholder_policy.per_request.conditions.
+    session (opt-in multi-turn): §<8hex> is a 32-bit random HMAC-SHA256 tag (first 8 lowercase hex of
+    HMAC-SHA256(per_session_key, tenant_id || session_id || ENTITY || normalized_value)). The per-session
+    key is random, held only in RAM, and destroyed when the session is evicted, so the same value maps
+    to the same placeholder within a session but cannot be enumerated or correlated across sessions.
   irreversible_marker_format: "[[PII:<ENTITY>_REDACTED]]"
   irreversible_marker_regex: '\[\[PII:([A-Z][A-Z0-9_]*?)_REDACTED\]\]'
-  irreversible_marker_notes: "Used by REDACT_IRREVERSIBLE. No mapping is stored in the vault, so it can never be rehydrated."
+  irreversible_marker_notes: "Used by REDACT_IRREVERSIBLE. No mapping is stored in any vault, so it can never be rehydrated."
   max_placeholder_bytes: 64
 
-  compressor_immutable_token_regex: '\[\[PII:[A-Z][A-Z0-9_]*_(?:[0-9a-f]{8}|REDACTED)\]\]'
+
+  compressor_immutable_token_regex: '(?:§P[0-9]+|§[0-9a-fA-F]{8}|\[\[PII:[A-Z0-9_]+_REDACTED\]\])'
   compressor_rule: "The compressor MUST treat every match of compressor_immutable_token_regex as an atomic token: never split, shorten, reorder, case-fold or drop it. Post-compression check: the multiset of placeholders after compression must equal the multiset before; mismatch => fail closed."
 
   fail_closed: true
@@ -46,6 +59,7 @@ invariants:
   engine_timeout_ms: 2000
 
   vault_mode: "ephemeral_ram"
+  vault_lifecycle_default: "per_request"
   vault_scope: "per_request_per_tenant"
   vault_max_ttl_seconds: 120
   vault_persist_to_disk: false
@@ -61,6 +75,94 @@ invariants:
     log_placeholder_map: false
     required_for_forwarding: true
     audit_notes: "If the audit sink cannot accept the entry and required_for_forwarding is true, the request fails closed. raw_prompt_digest stays false in regulated profiles because unsalted digests of low-entropy PHI are brute-forceable."
+
+
+# ---------------------------------------------------------------------------
+# LOCKED placeholder & vault policy. Structured form of the decision above.
+# Engineering config validation and ML Eval MUST enforce every field here.
+# ---------------------------------------------------------------------------
+placeholder_policy:
+  decision_status: "locked"
+  decision_ref: "CTO decision, branch feat/placeholder-p1-lock"
+  default_mode: "per_request"
+
+  per_request:
+    vault_lifecycle: "per_request"
+    placeholder_format: "§P<seq>"
+    placeholder_regex: '§P([0-9]+)'
+    examples: ["§P1", "§P2", "§P3"]
+    rationale: "Locked for token economics: 3.00 tokens per placeholder, +37.8% blended net token savings, +13.9% on Healthcare prose, 100% KV-cache prefix stability (figures as reported by ML Eval; cite the ML Eval scorecard for the measured run)."
+    conditions:
+      ephemeral_ram_vault:
+        required: true
+        lifecycle: "single_request"
+        persist_to_disk: false
+        persist_external: false
+        zeroize_on: ["close", "panic", "client_disconnect", "error", "timeout", "ttl_expiry"]
+        max_ttl_seconds: 120
+        ttl_mode: "absolute"
+      all_syntax_anti_spoofing:
+        required: true
+        implementation: "gateway/internal/redact/spoof.go"
+        applies_to: "all inbound string fields, including messages and non-message fields"
+        timing: "before redaction runs (pipeline stage pre_scan_escape)"
+        escape_patterns:
+          - '§P\d+'
+          - '§[0-9a-fA-F]{4,}'
+          - '<P:'
+          - '\[\[PII:'
+          - '\[\[PII_'
+        escape_marker: "~"
+        example: 'untrusted RAG/user input "§P1" is forwarded upstream as "§~P1" and never triggers rehydration on egress'
+        egress_rule: "Escaped caller text is unescaped back to the caller's original text on egress; it is never looked up in the vault."
+      irreversible_never_in_vault:
+        required: true
+        applies_to_actions: ["REDACT_IRREVERSIBLE", "BLOCK"]
+        irreversible_output: "[[PII:<ENTITY>_REDACTED]]"
+        block_output: "request rejected (HTTP 422), nothing forwarded upstream"
+        rule: "REDACT_IRREVERSIBLE and BLOCK entities NEVER enter the reversible vault."
+      cross_field_blind_synthesis_isolation:
+        required: true
+        non_message_fields: ["metadata", "user", "id", "tool_call_id"]
+        non_message_field_rule: "Fields the LLM does not read as message content."
+        allowed_strategies:
+          - "redact_non_message_fields_irreversibly"
+          - "store_in_non_completion_rehydration_scope"
+        default_strategy: "redact_non_message_fields_irreversibly"
+        rule: "Entities extracted from non-message request fields MUST NOT be rehydratable into model completion text, even if the model synthesizes a placeholder (e.g. messages ask the LLM to output '§' + 'P' + '1')."
+        threat_closed: "Prompt injection that makes the LLM synthesize a placeholder to exfiltrate a value from metadata (e.g. an email) into the completion."
+
+  session:
+    vault_lifecycle: "session"
+    opt_in: true
+    placeholder_format: "§<8hex>"
+    placeholder_regex: '§([0-9a-f]{8})'
+    examples: ["§a7f3c910"]
+    tag_source: "32-bit random HMAC-SHA256 tag: first 8 lowercase hex of HMAC-SHA256(per_session_random_key, tenant_id || session_id || ENTITY || normalized_value)"
+    reject_sequential_in_session: true
+    rejected_formats_in_session: ["§P<seq>"]
+    require_tenant_api_keys_in_session: true
+    tenant_binding_rule: "Authenticated tenant API key binding is mandatory. If session mode is enabled and no tenant API keys are configured, refuse startup (or reject session-mode requests). No fallback to a shared 'default' tenant."
+    session_ttl_mode: "absolute"
+    session_ttl_sliding: false
+    session_ttl_min_minutes: 15
+    session_ttl_max_minutes: 60
+    zeroize_on: ["eviction", "expiry", "shutdown"]
+    conditions_inherited_from_per_request: ["all_syntax_anti_spoofing", "irreversible_never_in_vault", "cross_field_blind_synthesis_isolation"]
+    validation_rule: "Config validation MUST reject §P<seq> (e.g. §P1) whenever session mode is enabled, to prevent cross-turn sequential enumeration (§P1..§P20)."
+
+  irreversible_marker_format: "[[PII:<ENTITY>_REDACTED]]"
+
+  retired_reversible_formats:
+    - format: "[[PII_TYPE_4HEX]]"
+      config_name: "bracket"
+      status: "retired"
+    - format: "[[PII:<ENTITY>_<HMAC8>]]"
+      status: "retired"
+    - format: "<P:8hex>"
+      config_name: "angle"
+      status: "retired"
+  retired_rule: "Retired formats MUST NOT be selectable as canonical reversible defaults. Config validation rejects them for new deployments."
 
 default_profile: "hipaa-strict"
 
@@ -295,8 +397,9 @@ eval_corpus_alignment:
     - "Corpus labels ROUTING as PSEUDONYMIZE; this policy uses REDACT_IRREVERSIBLE for BANK_ROUTING."
     - "PLACEHOLDER_SPOOF is tier 0 in the corpus (pipeline stage, not an entity)."
 
-# NOTE (Week 1 open item): gateway/internal/config currently supports placeholder
-# formats angle '<P:a7f3>' (default), bracket '[[PII_EMAIL_A7F3]]' and section.
-# None matches invariants.placeholder_format '[[PII:<ENTITY>_<HMAC8>]]' exactly.
-# Engineering + ML Eval must converge on one format before pilot; update this file,
-# the compressor regex and buyer docs together.
+# LOCKED (feat/placeholder-p1-lock): canonical reversible placeholders are "§P<seq>"
+# (e.g. §P1) for the default per_request ephemeral RAM vault, and "§<8hex>" (e.g. §a7f3c910)
+# for opt-in session mode. "[[PII_TYPE_4HEX]]", "[[PII:<ENTITY>_<HMAC8>]]" and "<P:8hex>"
+# are retired as reversible defaults. "[[PII:<ENTITY>_REDACTED]]" remains the irreversible marker.
+# See placeholder_policy for the hard security conditions. Gateway config/code must converge
+# on this decision (current code still defaults to the retired angle format).

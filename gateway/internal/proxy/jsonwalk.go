@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"sort"
 	"strings"
 
 	"compliance-gateway/gateway/internal/audit"
@@ -74,9 +75,35 @@ var safeEnumKeys = map[string]bool{
 	"source_type":      true,
 }
 
+// llmVisibleTopKeys are top-level request fields whose content is directly visible to the
+// LLM and eligible for reversible placeholder vaulting. All other top-level fields
+// (e.g. metadata, user, id, previous_response_id, unknown keys) are redacted irreversibly
+// so a blind-synthesis prompt injection in messages can NEVER exfiltrate them (CSA Condition #4).
+var llmVisibleTopKeys = map[string]bool{
+	"messages":     true,
+	"system":       true,
+	"input":        true,
+	"instructions": true,
+	"tools":        true,
+	"functions":    true,
+	"prompt":       true,
+}
+
+// nonMessageFieldKeys are field names that MUST ALWAYS be redacted irreversibly even when
+// nested inside messages/input/tools (e.g. id, tool_call_id, metadata, user).
+var nonMessageFieldKeys = map[string]bool{
+	"metadata":             true,
+	"user":                 true,
+	"id":                   true,
+	"tool_call_id":         true,
+	"tool_use_id":          true,
+	"call_id":              true,
+	"previous_response_id": true,
+}
+
 var (
-	reSafeEnumVal   = regexp.MustCompile("^[a-zA-Z][a-zA-Z_.-]{0,31}$")
-	reSafeModelSlug = regexp.MustCompile("^[a-zA-Z0-9._:/-]{1,128}$")
+	reSafeEnumVal    = regexp.MustCompile("^[a-zA-Z][a-zA-Z_.-]{0,31}$")
+	reSafeModelSlug  = regexp.MustCompile("^[a-zA-Z0-9._:/-]{1,128}$")
 	reModelPIIDigits = regexp.MustCompile("(^|[^0-9])([0-9]{3}-?[0-9]{2}-?[0-9]{4}|[0-9]{3}-[0-9]{3}-[0-9]{4}|[0-9]{10,})([^0-9]|$)")
 )
 
@@ -104,6 +131,9 @@ func safeModelForAudit(m string) string {
 // redactJSONRequest validates top-level request structure and recursively redacts
 // ALL JSON string values anywhere in the payload (including tools[].function.description,
 // metadata, user, non-text content parts, thinking/redacted_thinking, and unknown keys).
+// Non-message fields (metadata, user, id, tool_call_id, etc.) are strictly redacted
+// irreversibly (never entering the reversible vault) to enforce CSA Condition #4
+// (cross-field blind-synthesis isolation).
 func redactJSONRequest(
 	ctx context.Context,
 	provider Provider,
@@ -152,7 +182,7 @@ func redactJSONRequest(
 		stats.Model = safeModelForAudit(modelVal)
 	}
 
-	redactedRoot, err := walkRedactValue(ctx, "", top, tenantID, pipeline, store, &stats)
+	redactedRoot, err := walkRedactValue(ctx, "", top, tenantID, pipeline, store, &stats, true, false)
 	if err != nil {
 		return nil, stats, err
 	}
@@ -166,6 +196,20 @@ func redactJSONRequest(
 	return bytes.TrimRight(out.Bytes(), "\n"), stats, nil
 }
 
+func redactString(
+	ctx context.Context,
+	tenantID string,
+	s string,
+	pipeline *redact.Pipeline,
+	store vault.Store,
+	reversibleAllowed bool,
+) (redact.Result, error) {
+	if reversibleAllowed {
+		return pipeline.Redact(ctx, tenantID, s, store)
+	}
+	return pipeline.RedactIrreversible(ctx, tenantID, s)
+}
+
 func walkRedactValue(
 	ctx context.Context,
 	key string,
@@ -174,6 +218,8 @@ func walkRedactValue(
 	pipeline *redact.Pipeline,
 	store vault.Store,
 	stats *redactStats,
+	isRoot bool,
+	reversibleAllowed bool,
 ) (any, error) {
 	switch v := val.(type) {
 	case string:
@@ -185,7 +231,7 @@ func walkRedactValue(
 		if shouldSkipRedaction(key, v) {
 			return v, nil
 		}
-		res, err := pipeline.Redact(ctx, tenantID, v, store)
+		res, err := redactString(ctx, tenantID, v, pipeline, store, reversibleAllowed)
 		if err != nil {
 			return nil, err
 		}
@@ -195,7 +241,7 @@ func walkRedactValue(
 	case []any:
 		out := make([]any, len(v))
 		for i, elem := range v {
-			rw, err := walkRedactValue(ctx, "", elem, tenantID, pipeline, store, stats)
+			rw, err := walkRedactValue(ctx, "", elem, tenantID, pipeline, store, stats, false, reversibleAllowed)
 			if err != nil {
 				return nil, err
 			}
@@ -204,14 +250,31 @@ func walkRedactValue(
 		return out, nil
 
 	case map[string]any:
+		// Sort keys deterministically so §P<seq> assignment order is 100% deterministic
+		// across requests and preserves KV-cache prefix stability.
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+
 		out := make(map[string]any, len(v))
-		for k, elem := range v {
+		for _, k := range keys {
+			elem := v[k]
+			childReversible := reversibleAllowed
+			if isRoot {
+				childReversible = llmVisibleTopKeys[k] && !nonMessageFieldKeys[k]
+			} else if nonMessageFieldKeys[k] {
+				childReversible = false
+			}
+
 			// Redact object keys as well as values: PII used as a key (e.g.
 			// metadata: {"bob@example.com": "x"}) must never reach upstream raw,
 			// and a credential used as a key triggers the policy BLOCK.
+			// Keys in non-message subtrees are redacted irreversibly (never vaulted).
 			rk := k
 			if k != "" && !safeSchemaKeys[k] {
-				res, err := pipeline.Redact(ctx, tenantID, k, store)
+				res, err := redactString(ctx, tenantID, k, pipeline, store, childReversible)
 				if err != nil {
 					return nil, err
 				}
@@ -221,7 +284,7 @@ func walkRedactValue(
 			if _, dup := out[rk]; dup {
 				return nil, fmt.Errorf("%w: object key collision after redaction", redact.ErrFailClosed)
 			}
-			rw, err := walkRedactValue(ctx, k, elem, tenantID, pipeline, store, stats)
+			rw, err := walkRedactValue(ctx, k, elem, tenantID, pipeline, store, stats, false, childReversible)
 			if err != nil {
 				return nil, err
 			}
@@ -311,4 +374,6 @@ var safeSchemaKeys = map[string]bool{
 	"model": true, "messages": true, "role": true, "content": true, "type": true,
 	"stream": true, "temperature": true, "max_tokens": true, "tools": true,
 	"function": true, "parameters": true, "system": true, "input": true,
+	"instructions": true, "metadata": true, "user": true, "id": true,
+	"tool_call_id": true, "tool_use_id": true,
 }

@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read  # gitleaks-action lists PR commits on pull_request events
 
 jobs:
   test-build-cve-gate:
@@ -91,7 +92,6 @@ jobs:
           path: gateway/sbom.cdx.json
 
       - name: Run gitleaks secret scan
-        working-directory: .
         uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

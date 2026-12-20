@@ -105,8 +105,24 @@ func (p *Pipeline) SetBeforeHook(fn func(ctx context.Context) error) {
 // Redact normalizes, escapes spoofed placeholders, detects, applies policy actions,
 // resolves overlaps, and replaces spans. Any error, panic, or deadline returns ErrFailClosed.
 // Any BLOCK match returns *BlockedError (wrapping ErrBlocked).
-func (p *Pipeline) Redact(ctx context.Context, tenantID, input string, store vault.Store) (res Result, err error) {
+func (p *Pipeline) Redact(ctx context.Context, tenantID, input string, store vault.Store) (Result, error) {
 	if store == nil {
+		return Result{}, fmt.Errorf("%w: nil vault store", ErrFailClosed)
+	}
+	return p.redactInternal(ctx, tenantID, input, store, false)
+}
+
+// RedactIrreversible executes the full fail-closed pipeline (normalization, all-syntax
+// anti-spoofing, Tier 1/2 detection, BLOCK enforcement) WITHOUT touching any reversible vault.
+// Every REDACT_REVERSIBLE span is emitted as an irreversible [[PII:<ENTITY>_REDACTED]] marker.
+// Used for non-message fields (metadata, user, id, tool_call_id) to enforce cross-field
+// blind-synthesis isolation (CSA Gate 1.9 / Condition #4).
+func (p *Pipeline) RedactIrreversible(ctx context.Context, tenantID, input string) (Result, error) {
+	return p.redactInternal(ctx, tenantID, input, nil, true)
+}
+
+func (p *Pipeline) redactInternal(ctx context.Context, tenantID, input string, store vault.Store, forceIrreversible bool) (res Result, err error) {
+	if !forceIrreversible && store == nil {
 		return Result{}, fmt.Errorf("%w: nil vault store", ErrFailClosed)
 	}
 	if p.policy == nil {
@@ -147,7 +163,11 @@ func (p *Pipeline) Redact(ctx context.Context, tenantID, input string, store vau
 	}
 
 	// Step 2: Pre-scan placeholder-spoofing escape across ALL placeholder syntaxes.
-	escaped := EscapeSpoofedPlaceholders(normalized, store.Format())
+	var phFmt config.PlaceholderFormat
+	if store != nil {
+		phFmt = store.Format()
+	}
+	escaped := EscapeSpoofedPlaceholders(normalized, phFmt)
 	if err := rctx.Err(); err != nil {
 		return Result{}, fmt.Errorf("%w: %v", ErrFailClosed, err)
 	}
@@ -236,13 +256,19 @@ func (p *Pipeline) Redact(ctx context.Context, tenantID, input string, store vau
 			irrev++
 			total++
 		case ModeReversible:
-			tok, putErr := store.Put(sp.EntityType, []byte(rawVal))
-			if putErr != nil {
-				return Result{}, fmt.Errorf("%w: vault put: %v", ErrFailClosed, putErr)
+			if forceIrreversible {
+				out.WriteString("[[PII:" + sp.EntityType + "_REDACTED]]")
+				irrev++
+				total++
+			} else {
+				tok, putErr := store.Put(sp.EntityType, []byte(rawVal))
+				if putErr != nil {
+					return Result{}, fmt.Errorf("%w: vault put: %v", ErrFailClosed, putErr)
+				}
+				out.WriteString(tok)
+				rev++
+				total++
 			}
-			out.WriteString(tok)
-			rev++
-			total++
 		case ModeAuditOnly:
 			out.WriteString(rawVal)
 			auditOnly++

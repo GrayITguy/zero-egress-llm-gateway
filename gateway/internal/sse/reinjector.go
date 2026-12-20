@@ -11,10 +11,10 @@ const maxHoldbackBytes = 64
 // LookupFunc resolves a placeholder token to its vaulted plaintext bytes.
 type LookupFunc func(placeholder string) ([]byte, bool)
 
-// ReInjector is a streaming holdback state machine that restores reversible
-// 8-hex (32-bit) placeholders and unescapes anti-spoofing markers across ALL
-// placeholder syntaxes and arbitrary byte boundaries (including 1-byte chunks),
-// with optional JSON string escaping for tool arguments.
+// ReInjector is a streaming holdback state machine that restores canonical reversible
+// placeholders (§P<seq> for per_request, §<8hex> for session) and unescapes anti-spoofing
+// markers across ALL 5 placeholder syntaxes and arbitrary byte boundaries (including 1-byte
+// chunks), with optional JSON string escaping for tool arguments.
 type ReInjector struct {
 	format          config.PlaceholderFormat
 	lookup          LookupFunc
@@ -60,7 +60,7 @@ func (r *ReInjector) Feed(chunk string) string {
 			r.buf = r.buf[idx:]
 		}
 
-		// Check all spoof escape syntaxes first.
+		// Check all 5 spoof escape syntaxes first so escaped caller text never hits the vault.
 		spStatus, spLen, spUnescaped := matchAnySpoof(r.buf)
 		if spStatus == matchComplete {
 			out.Write(spUnescaped)
@@ -68,25 +68,10 @@ func (r *ReInjector) Feed(chunk string) string {
 			continue
 		}
 
-		// Check active placeholder syntax.
+		// Check active canonical placeholder syntax.
 		phStatus, phLen := r.matchPlaceholder(r.buf)
 		if phStatus == matchComplete {
-			tok := string(r.buf[:phLen])
-			if r.lookup != nil {
-				if plain, ok := r.lookup(tok); ok {
-					r.rehydratedCount++
-					if r.jsonEscape {
-						out.WriteString(EscapeJSONStringContent(plain))
-					} else {
-						out.Write(plain)
-					}
-					clear(plain)
-				} else {
-					out.Write(r.buf[:phLen])
-				}
-			} else {
-				out.Write(r.buf[:phLen])
-			}
+			r.emitPlaceholder(&out, r.buf[:phLen])
 			r.buf = r.buf[phLen:]
 			continue
 		}
@@ -102,15 +87,44 @@ func (r *ReInjector) Feed(chunk string) string {
 	return out.String()
 }
 
-// Flush emits any remaining held bytes verbatim on stream EOF, block stop, or [DONE].
+// Flush emits any remaining held bytes on stream EOF, block stop, or [DONE].
+// For variable-length §P<seq> placeholders held at EOF waiting for a non-digit terminator,
+// Flush resolves the complete §P<digits> token before draining any remaining bytes.
 // Guarantees zero dropped characters.
 func (r *ReInjector) Flush() string {
 	if len(r.buf) == 0 {
 		return ""
 	}
+	if r.format == config.FormatSectionSeq {
+		if phLen := matchSectionSeqAtEOF(r.buf); phLen > 0 {
+			var out bytes.Buffer
+			r.emitPlaceholder(&out, r.buf[:phLen])
+			if phLen < len(r.buf) {
+				out.Write(r.buf[phLen:])
+			}
+			r.buf = r.buf[:0]
+			return out.String()
+		}
+	}
 	res := string(r.buf)
 	r.buf = r.buf[:0]
 	return res
+}
+
+func (r *ReInjector) emitPlaceholder(out *bytes.Buffer, rawTok []byte) {
+	if r.lookup != nil {
+		if plain, ok := r.lookup(string(rawTok)); ok {
+			r.rehydratedCount++
+			if r.jsonEscape {
+				out.WriteString(EscapeJSONStringContent(plain))
+			} else {
+				out.Write(plain)
+			}
+			clear(plain)
+			return
+		}
+	}
+	out.Write(rawTok)
 }
 
 type matchStatus int
@@ -130,23 +144,31 @@ func indexNextOpener(b []byte) int {
 	return -1
 }
 
+type spoofKind int
+
+const (
+	spoofTails spoofKind = iota
+	spoofSectionSeq
+	spoofSectionHex
+)
+
 type spoofSpec struct {
-	lead    []byte
-	tails   [][]byte
-	hexTail bool // tail is a single ASCII hex digit (bare §<hex> anti-oracle form)
+	lead  []byte
+	tails [][]byte
+	kind  spoofKind
 }
 
 var allSpoofSpecs = []spoofSpec{
-	{lead: []byte("<"), tails: [][]byte{[]byte("P:")}},
-	{lead: []byte("[["), tails: [][]byte{[]byte("PII_"), []byte("PII:")}},
-	{lead: []byte{0xC2, 0xA7}, tails: [][]byte{[]byte("P")}},
-	{lead: []byte{0xC2, 0xA7}, hexTail: true}, // bare §~<hex> (compact §<8hex> form)
+	{lead: []byte("<"), tails: [][]byte{[]byte("P:")}, kind: spoofTails},
+	{lead: []byte("[["), tails: [][]byte{[]byte("PII_"), []byte("PII:")}, kind: spoofTails},
+	{lead: []byte{0xC2, 0xA7}, kind: spoofSectionSeq}, // §~P<hex> (§P<seq> and retired §P<hex>)
+	{lead: []byte{0xC2, 0xA7}, kind: spoofSectionHex}, // §~<4+hex>
 }
 
 func matchAnySpoof(b []byte) (matchStatus, int, []byte) {
 	anyPrefix := false
 	for _, spec := range allSpoofSpecs {
-		st, n, unesc := matchOneSpoof(b, spec.lead, spec.tails, spec.hexTail)
+		st, n, unesc := matchOneSpoof(b, spec)
 		if st == matchComplete {
 			return matchComplete, n, unesc
 		}
@@ -160,7 +182,8 @@ func matchAnySpoof(b []byte) (matchStatus, int, []byte) {
 	return matchNone, 0, nil
 }
 
-func matchOneSpoof(b, lead []byte, tails [][]byte, hexTail bool) (matchStatus, int, []byte) {
+func matchOneSpoof(b []byte, spec spoofSpec) (matchStatus, int, []byte) {
+	lead := spec.lead
 	if len(b) < len(lead) {
 		if bytes.HasPrefix(lead, b) {
 			return matchPrefix, 0, nil
@@ -185,18 +208,34 @@ func matchOneSpoof(b, lead []byte, tails [][]byte, hexTail bool) (matchStatus, i
 	}
 
 	rem := b[i:]
-	if hexTail {
+	switch spec.kind {
+	case spoofSectionSeq:
+		// Escaped §~P followed by any hex char: covers canonical §P<seq> and retired §P<hex>.
+		if rem[0] != 'P' {
+			return matchNone, 0, nil
+		}
+		if len(rem) < 2 {
+			return matchPrefix, 0, nil
+		}
+		if !isHexByte(rem[1]) {
+			return matchNone, 0, nil
+		}
+		unesc := make([]byte, 0, len(lead)+tildes+1)
+		unesc = append(unesc, lead...)
+		for k := 0; k < tildes-1; k++ {
+			unesc = append(unesc, '~')
+		}
+		unesc = append(unesc, 'P', rem[1])
+		return matchComplete, i + 2, unesc
+
+	case spoofSectionHex:
 		if len(rem) < 4 {
-			hexPrefix := true
 			for _, c := range rem {
 				if !isHexByte(c) {
-					hexPrefix = false
+					return matchNone, 0, nil
 				}
 			}
-			if hexPrefix {
-				return matchPrefix, 0, nil
-			}
-			return matchNone, 0, nil
+			return matchPrefix, 0, nil
 		}
 		if isHexByte(rem[0]) && isHexByte(rem[1]) && isHexByte(rem[2]) && isHexByte(rem[3]) {
 			unesc := make([]byte, 0, len(lead)+tildes)
@@ -208,75 +247,48 @@ func matchOneSpoof(b, lead []byte, tails [][]byte, hexTail bool) (matchStatus, i
 			return matchComplete, i + 1, unesc
 		}
 		return matchNone, 0, nil
-	}
-	anyPrefix := false
-	for _, tail := range tails {
-		if len(rem) < len(tail) {
-			if bytes.HasPrefix(tail, rem) {
-				anyPrefix = true
+
+	default:
+		anyPrefix := false
+		for _, tail := range spec.tails {
+			if len(rem) < len(tail) {
+				if bytes.HasPrefix(tail, rem) {
+					anyPrefix = true
+				}
+				continue
 			}
-			continue
-		}
-		if bytes.Equal(rem[:len(tail)], tail) {
-			unesc := make([]byte, 0, len(lead)+tildes-1+len(tail))
-			unesc = append(unesc, lead...)
-			for k := 0; k < tildes-1; k++ {
-				unesc = append(unesc, '~')
+			if bytes.Equal(rem[:len(tail)], tail) {
+				unesc := make([]byte, 0, len(lead)+tildes-1+len(tail))
+				unesc = append(unesc, lead...)
+				for k := 0; k < tildes-1; k++ {
+					unesc = append(unesc, '~')
+				}
+				unesc = append(unesc, tail...)
+				return matchComplete, i + len(tail), unesc
 			}
-			unesc = append(unesc, tail...)
-			return matchComplete, i + len(tail), unesc
 		}
+		if anyPrefix {
+			return matchPrefix, 0, nil
+		}
+		return matchNone, 0, nil
 	}
-	if anyPrefix {
-		return matchPrefix, 0, nil
-	}
-	return matchNone, 0, nil
 }
 
 func (r *ReInjector) matchPlaceholder(b []byte) (matchStatus, int) {
 	switch r.format {
-	case config.FormatBracket:
-		return matchBracketPlaceholder(b)
-	case config.FormatSection:
-		return matchSectionPlaceholder(b)
-	case config.FormatAngle:
+	case config.FormatSectionHex:
+		return matchSectionHexPlaceholder(b)
+	case config.FormatSectionSeq:
 		fallthrough
 	default:
-		return matchAnglePlaceholder(b)
+		return matchSectionSeqPlaceholder(b)
 	}
 }
 
-// <P:[0-9a-f]{8}> (12 bytes)
-func matchAnglePlaceholder(b []byte) (matchStatus, int) {
-	prefix := []byte("<P:")
-	if len(b) < len(prefix) {
-		if bytes.HasPrefix(prefix, b) {
-			return matchPrefix, 0
-		}
-		return matchNone, 0
-	}
-	if !bytes.Equal(b[:len(prefix)], prefix) {
-		return matchNone, 0
-	}
-	for i := 3; i < 11; i++ {
-		if i >= len(b) {
-			return matchPrefix, 0
-		}
-		if !isLowerHex(b[i]) {
-			return matchNone, 0
-		}
-	}
-	if len(b) < 12 {
-		return matchPrefix, 0
-	}
-	if b[11] != '>' {
-		return matchNone, 0
-	}
-	return matchComplete, 12
-}
-
-// §P[0-9a-f]{8} (11 bytes: 2 bytes for § + 1 byte for P + 8 hex bytes)
-func matchSectionPlaceholder(b []byte) (matchStatus, int) {
+// §P[0-9]+ (variable-length sequential placeholder for per_request mode).
+// Waits for a non-digit terminator (or EOF via Flush) so §P12 split across
+// 1-byte chunks never prematurely matches §P1.
+func matchSectionSeqPlaceholder(b []byte) (matchStatus, int) {
 	prefix := []byte{0xC2, 0xA7, 'P'}
 	if len(b) < len(prefix) {
 		if bytes.HasPrefix(prefix, b) {
@@ -287,20 +299,39 @@ func matchSectionPlaceholder(b []byte) (matchStatus, int) {
 	if !bytes.Equal(b[:len(prefix)], prefix) {
 		return matchNone, 0
 	}
-	for i := 3; i < 11; i++ {
-		if i >= len(b) {
-			return matchPrefix, 0
-		}
-		if !isLowerHex(b[i]) {
-			return matchNone, 0
-		}
+	i := len(prefix)
+	for i < len(b) && isDigit(b[i]) {
+		i++
 	}
-	return matchComplete, 11
+	if i == len(b) {
+		return matchPrefix, 0
+	}
+	if i == len(prefix) {
+		// Saw '§P' followed by a non-digit (e.g. "§Px").
+		return matchNone, 0
+	}
+	return matchComplete, i
 }
 
-// [[PII_[A-Z0-9_]+_[0-9A-F]{8}]]
-func matchBracketPlaceholder(b []byte) (matchStatus, int) {
-	prefix := []byte("[[PII_")
+// matchSectionSeqAtEOF matches a complete §P[0-9]+ sitting at the start of buf on Flush().
+func matchSectionSeqAtEOF(b []byte) int {
+	prefix := []byte{0xC2, 0xA7, 'P'}
+	if len(b) <= len(prefix) || !bytes.Equal(b[:len(prefix)], prefix) {
+		return 0
+	}
+	i := len(prefix)
+	for i < len(b) && isDigit(b[i]) {
+		i++
+	}
+	if i == len(prefix) {
+		return 0
+	}
+	return i
+}
+
+// §[0-9a-f]{8} (10 bytes: 2 bytes for § + 8 lowercase hex bytes, for session mode).
+func matchSectionHexPlaceholder(b []byte) (matchStatus, int) {
+	prefix := []byte{0xC2, 0xA7}
 	if len(b) < len(prefix) {
 		if bytes.HasPrefix(prefix, b) {
 			return matchPrefix, 0
@@ -310,38 +341,19 @@ func matchBracketPlaceholder(b []byte) (matchStatus, int) {
 	if !bytes.Equal(b[:len(prefix)], prefix) {
 		return matchNone, 0
 	}
-
-	i := len(prefix)
-	for i < len(b) {
-		c := b[i]
-		if c == ']' {
-			if i+1 >= len(b) {
-				return matchPrefix, 0
-			}
-			if b[i+1] != ']' {
-				return matchNone, 0
-			}
-			body := b[len(prefix):i]
-			if len(body) < 10 { // at least 1 char entity + '_' + 8 hex
-				return matchNone, 0
-			}
-			sepIdx := len(body) - 9
-			if body[sepIdx] != '_' {
-				return matchNone, 0
-			}
-			for j := sepIdx + 1; j < len(body); j++ {
-				if !isUpperHex(body[j]) {
-					return matchNone, 0
-				}
-			}
-			return matchComplete, i + 2
+	for i := 2; i < 10; i++ {
+		if i >= len(b) {
+			return matchPrefix, 0
 		}
-		if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+		if !isLowerHex(b[i]) {
 			return matchNone, 0
 		}
-		i++
 	}
-	return matchPrefix, 0
+	return matchComplete, 10
+}
+
+func isDigit(c byte) bool {
+	return c >= '0' && c <= '9'
 }
 
 func isHexByte(c byte) bool {
@@ -350,10 +362,6 @@ func isHexByte(c byte) bool {
 
 func isLowerHex(c byte) bool {
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
-}
-
-func isUpperHex(c byte) bool {
-	return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F')
 }
 
 // StreamReInjector tracks independent holdback buffers per content block or tool-call index.

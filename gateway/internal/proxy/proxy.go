@@ -473,10 +473,14 @@ func (g *Gateway) handleProxy(provider Provider, upstreamBase, path string) http
 		}
 
 		var store vault.Store
-		if sessionID != "" && g.sessions != nil {
+		if sessionID != "" {
+			if !g.cfg.IsSessionMode() || g.sessions == nil || len(g.cfg.TenantAPIKeys) == 0 {
+				g.writeError(w, provider, reqID, path, http.StatusForbidden, "session_mode_disabled", "session mode is not enabled or tenant authentication is not configured", start, 0, false, "")
+				return
+			}
 			store, err = g.sessions.GetOrCreate(tenantID, sessionID)
 		} else {
-			store, err = vault.NewEphemeral(g.cfg.PlaceholderFormat, g.cfg.MaxEntriesPerSession)
+			store, err = vault.NewEphemeralWithTTL(g.cfg.PlaceholderFormat, g.cfg.MaxEntriesPerSession, g.cfg.PerRequestVaultTTL)
 		}
 		if err != nil {
 			g.metrics.IncFailClosed("vault_init_error")

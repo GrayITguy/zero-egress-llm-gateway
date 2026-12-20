@@ -58,7 +58,16 @@ flowchart LR
   GW -.-x|"ZERO egress"| BRAND
 ```
 
-Steps: (1) app sends prompt; (2) gateway escapes forged placeholder syntax, normalizes, detects Tier 1 deterministic and Tier 2 NER entities, replaces them with placeholders, compresses outside the cache-stable prefix, and forwards only the sanitized prompt; (3) provider responds with placeholders; (4) gateway restores reversible values, including placeholders split across stream chunks; (5) one audit entry is appended to the customer-held hash chain; (6) restored response returns to the app; the RAM vault is zeroized.
+Steps: (1) app sends prompt; (2) gateway escapes forged placeholder syntax in every inbound string field (all syntaxes: `§P<n>`, `§<hex>`, `<P:`, `[[PII:`, `[[PII_`), normalizes, detects Tier 1 deterministic and Tier 2 NER entities, replaces them with placeholders (default `per_request` mode: `§P<seq>`, e.g. `§P1`), compresses outside the cache-stable prefix, and forwards only the sanitized prompt; (3) provider responds with placeholders; (4) gateway restores reversible values, including placeholders split across stream chunks; (5) one audit entry is appended to the customer-held hash chain; (6) restored response returns to the app; the RAM vault is zeroized.
+
+## 1a. Placeholder & vault guarantees (locked)
+
+| Mode | Placeholder | Vault | Guarantees |
+|---|---|---|---|
+| **`per_request` (default)** | `§P<seq>` (e.g. `§P1`, `§P2`) | Ephemeral RAM, single request | Single-request lifecycle; zero disk/external persistence; byte-zeroed on close, panic, disconnect, error or timeout; hard TTL <= 120 s. |
+| **`session` (opt-in multi-turn)** | `§<8hex>` (32-bit random HMAC-SHA256 tag, e.g. `§a7f3c910`) | Ephemeral RAM, per authenticated tenant + session | Sequential `§P<seq>` is rejected by config validation in session mode; tenant API key authentication is mandatory (no shared `default` tenant); absolute (non-sliding) TTL, 15-60 min max; byte-zeroized on eviction, expiry and shutdown. |
+
+Both modes enforce: all-syntax inbound anti-spoofing before redaction (caller-injected `§P1` is forwarded upstream as `§~P1` and never rehydrated); irreversible (`REDACT_IRREVERSIBLE`) and `BLOCK` entities never enter the reversible vault (`[[PII:<ENTITY>_REDACTED]]` marker or request rejection); and cross-field blind-synthesis isolation, so entities from non-message fields (`metadata`, `user`, `id`, `tool_call_id`) can never be restored into model completion text. Retired reversible formats: `[[PII_TYPE_4HEX]]`, `[[PII:<ENTITY>_<HMAC8>]]`, `<P:8hex>`.
 
 ## 2. Network egress allowlist
 

@@ -23,9 +23,8 @@ func feedOneByteAtATime(ri *ReInjector, input string) string {
 
 func TestOneByteChunkingAllFormats(t *testing.T) {
 	formats := []config.PlaceholderFormat{
-		config.FormatAngle,
-		config.FormatBracket,
-		config.FormatSection,
+		config.FormatSectionSeq,
+		config.FormatSectionHex,
 	}
 
 	for _, fmtType := range formats {
@@ -42,10 +41,10 @@ func TestOneByteChunkingAllFormats(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		stream := "Hello " + tokEmail + ", your balance is " + tokAmt + ". False openers: < [ [[ § §X <P:zzzz> end."
+		stream := "Hello " + tokEmail + ", your balance is " + tokAmt + ". False openers: < [ [[ § §X § 164.514 end."
 		ri := NewReInjector(fmtType, v.Lookup, false)
 		got := feedOneByteAtATime(ri, stream)
-		want := "Hello alice@clinic.org, your balance is $1,234.56. False openers: < [ [[ § §X <P:zzzz> end."
+		want := "Hello alice@clinic.org, your balance is $1,234.56. False openers: < [ [[ § §X § 164.514 end."
 		if got != want {
 			t.Fatalf("format %s mismatch:\nwant: %q\ngot:  %q", fmtType, want, got)
 		}
@@ -53,11 +52,43 @@ func TestOneByteChunkingAllFormats(t *testing.T) {
 	}
 }
 
+func TestMultiDigitSeqPlaceholderAtChunkBoundaryAndEOF(t *testing.T) {
+	v, err := vault.NewEphemeral(config.FormatSectionSeq, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	var tok1, tok12 string
+	for i := 1; i <= 12; i++ {
+		tok, err := v.Put("EMAIL", []byte("user"+string(rune('a'+i))+"@corp.com"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 1 {
+			tok1 = tok
+		}
+		if i == 12 {
+			tok12 = tok
+		}
+	}
+	if tok1 != "§P1" || tok12 != "§P12" {
+		t.Fatalf("expected §P1 and §P12, got %q and %q", tok1, tok12)
+	}
+
+	// Verify §P12 split 1 byte at a time does NOT prematurely match §P1, and resolves at EOF via Flush().
+	ri := NewReInjector(config.FormatSectionSeq, v.Lookup, false)
+	got := feedOneByteAtATime(ri, "first="+tok1+" twelfth="+tok12)
+	want := "first=userb@corp.com twelfth=userm@corp.com"
+	if got != want {
+		t.Fatalf("multi-digit seq mismatch:\nwant: %q\ngot:  %q", want, got)
+	}
+}
+
 func TestContextAwareJSONEscapingForToolArguments(t *testing.T) {
 	formats := []config.PlaceholderFormat{
-		config.FormatAngle,
-		config.FormatBracket,
-		config.FormatSection,
+		config.FormatSectionSeq,
+		config.FormatSectionHex,
 	}
 
 	trickyLiteral := "O\"Brien \\ Ward 4\nLine 2\t日本語"
@@ -89,12 +120,12 @@ func TestContextAwareJSONEscapingForToolArguments(t *testing.T) {
 }
 
 func TestParallelToolCallsInterleaved(t *testing.T) {
-	v, _ := vault.NewEphemeral(config.FormatAngle, 100)
+	v, _ := vault.NewEphemeral(config.FormatSectionSeq, 100)
 	defer v.Close()
 	tok1, _ := v.Put("EMAIL", []byte("one@example.com"))
 	tok2, _ := v.Put("EMAIL", []byte("two\"quoted\"@example.com"))
 
-	sr := NewStreamReInjector(config.FormatAngle, v.Lookup)
+	sr := NewStreamReInjector(config.FormatSectionSeq, v.Lookup)
 	s0 := "{\"to\":\"" + tok1 + "\"}"
 	s1 := "{\"to\":\"" + tok2 + "\"}"
 
@@ -128,9 +159,8 @@ func TestParallelToolCallsInterleaved(t *testing.T) {
 
 func TestSpoofedPlaceholderCannotExfiltrateVaultEntry(t *testing.T) {
 	formats := []config.PlaceholderFormat{
-		config.FormatAngle,
-		config.FormatBracket,
-		config.FormatSection,
+		config.FormatSectionSeq,
+		config.FormatSectionHex,
 	}
 
 	for _, fmtType := range formats {
@@ -164,15 +194,14 @@ func TestSpoofedPlaceholderCannotExfiltrateVaultEntry(t *testing.T) {
 }
 
 func FuzzSSEReInjector(f *testing.F) {
-	f.Add("Hello <P:a7f3> world [[PII_EMAIL_A7F3]] §Pa7f3 <~P:dead> [[~PII_EMAIL_DEAD]] §~Pdead", uint8(0), uint8(1), false)
-	f.Add("{\"a\":\"<P:a7f3>\",\"b\":\"<~P:a7f3>\"}", uint8(0), uint8(1), true)
-	f.Add("{\"a\":\"[[PII_EMAIL_A7F3]]\",\"b\":\"[[~PII_EMAIL_A7F3]]\"}", uint8(1), uint8(2), true)
-	f.Add("{\"a\":\"§Pa7f3\",\"b\":\"§~Pa7f3\"}", uint8(2), uint8(1), true)
-	f.Add("<<<P:a7f3> [[[PII_EMAIL_A7F3]] §§§Pa7f3", uint8(0), uint8(3), false)
+	f.Add("Hello §P1 world §P12 §a7f3c910 §~P1 §~a7f3c910 <~P:dead> [[~PII:EMAIL:dead]] [[~PII_EMAIL_DEAD]]", uint8(0), uint8(1), false)
+	f.Add("{\"a\":\"§P1\",\"b\":\"§~P1\",\"c\":\"§P12\"}", uint8(0), uint8(1), true)
+	f.Add("{\"a\":\"§a7f3c910\",\"b\":\"§~a7f3c910\"}", uint8(1), uint8(2), true)
+	f.Add("§§§P1 §§§a7f3c910 § 164.514", uint8(0), uint8(3), false)
 
 	lookup := func(tok string) ([]byte, bool) {
 		switch tok {
-		case "<P:a7f3>", "[[PII_EMAIL_A7F3]]", "§Pa7f3":
+		case "§P1", "§P12", "§a7f3c910":
 			return []byte("secret\"val\\with\nnewline"), true
 		default:
 			return nil, false
@@ -180,9 +209,8 @@ func FuzzSSEReInjector(f *testing.F) {
 	}
 
 	formats := []config.PlaceholderFormat{
-		config.FormatAngle,
-		config.FormatBracket,
-		config.FormatSection,
+		config.FormatSectionSeq,
+		config.FormatSectionHex,
 	}
 
 	f.Fuzz(func(t *testing.T, input string, fmtIdx uint8, chunkSize uint8, jsonEscape bool) {

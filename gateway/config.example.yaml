@@ -20,17 +20,25 @@ upstream_timeout: 5m
 redaction_timeout: 250ms   # Fail-closed HTTP 503 if exceeded
 max_body_bytes: 16777216   # 16 MiB
 
-# Configurable reversible placeholder format: angle | bracket | section
-#   angle:   <P:a7f3>
-#   bracket: [[PII_EMAIL_A7F3]]
-#   section: §Pa7f3
-placeholder_format: "angle"
+# Locked canonical placeholder & vault policy (CSA Gate 1.9 / 4.12):
+#   per_request (default): placeholder_format: "section_seq" (§P1, §P2, ...), RAM-only, TTL <= 120s
+#   session (opt-in):      placeholder_format: "section_hex" (§a7f3c910), requires tenant_api_keys,
+#                          absolute (non-sliding) session_ttl in [15m, 60m].
+#   Retired formats (angle, bracket) are rejected by config validation.
+vault_lifecycle: "per_request"
+session_mode_enabled: false
+placeholder_format: "section_seq"
+per_request_vault_ttl: 60s # Hard cap 120s per compliance spec
 
-# Opt-in session mode (only active when X-Gateway-Session-Id header is sent).
-# Strictly clamped to [15m, 60m]; explicitly zeroed in RAM on eviction/expiry/shutdown.
-session_ttl: 60s # Hard cap 120s per compliance spec
+# Opt-in session mode settings (only active when vault_lifecycle: "session" or session_mode_enabled: true).
+# Strictly absolute (non-sliding) TTL in [15m, 60m]; explicitly zeroed in RAM on eviction/expiry/shutdown.
+session_ttl: 30m
 max_sessions: 1000
 max_entries_per_session: 10000
+
+# Mandatory when session mode is enabled (no shared "default" tenant fallback):
+# tenant_api_keys:
+#   "gw_live_acme_secret_key": "acme-health"
 
 # Structured JSON stdout log level (debug | info | warn | error)
 # Logs metadata ONLY — never prompts, responses, auth headers, or PII.

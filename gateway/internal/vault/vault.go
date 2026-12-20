@@ -15,9 +15,12 @@ import (
 )
 
 var (
-	ErrVaultClosed    = errors.New("vault is closed")
-	ErrVaultCapacity  = errors.New("vault entry limit exceeded")
-	ErrInvalidSession = errors.New("session id must not be empty")
+	ErrVaultClosed          = errors.New("vault is closed")
+	ErrVaultExpired         = errors.New("vault TTL expired")
+	ErrVaultCapacity        = errors.New("vault entry limit exceeded")
+	ErrInvalidSession       = errors.New("session id must not be empty")
+	ErrInvalidTenant        = errors.New("tenant id must not be empty")
+	ErrInvalidSessionFormat = errors.New("session mode forbids sequential section_seq placeholders; use section_hex")
 )
 
 // Store is the minimal interface used by redaction and re-injection.
@@ -29,30 +32,71 @@ type Store interface {
 }
 
 // EphemeralVault is a RAM-only vault storing plaintext values strictly as []byte
-// so every secret and the ephemeral HMAC key are explicitly zeroed on eviction.
+// so every secret and the ephemeral HMAC key are explicitly zeroed on eviction or expiry.
 type EphemeralVault struct {
 	mu                 sync.RWMutex
 	format             config.PlaceholderFormat
 	maxEntries         int
 	key                []byte
+	tenantID           string
+	sessionID          string
+	seq                uint64
+	expiresAt          time.Time
+	now                func() time.Time
 	closed             bool
 	placeholderToPlain map[string][]byte
 	hashToPlaceholder  map[[32]byte]string
 }
 
-// NewEphemeral creates a per-request ephemeral RAM vault with a fresh 256-bit HMAC key.
+// NewEphemeral creates a per-request ephemeral RAM vault with a fresh 256-bit HMAC key
+// and the default 120s hard TTL cap.
 func NewEphemeral(format config.PlaceholderFormat, maxEntries int) (*EphemeralVault, error) {
+	return NewEphemeralWithTTL(format, maxEntries, config.MaxPerRequestVaultTTL)
+}
+
+// NewEphemeralWithTTL creates a per-request ephemeral RAM vault enforcing a hard TTL <= 120s.
+func NewEphemeralWithTTL(format config.PlaceholderFormat, maxEntries int, ttl time.Duration) (*EphemeralVault, error) {
 	if maxEntries <= 0 {
 		maxEntries = 10000
+	}
+	if ttl <= 0 || ttl > config.MaxPerRequestVaultTTL {
+		ttl = config.MaxPerRequestVaultTTL
 	}
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		return nil, fmt.Errorf("generate ephemeral vault key: %w", err)
 	}
+	nowFn := time.Now
 	return &EphemeralVault{
 		format:             format,
 		maxEntries:         maxEntries,
 		key:                key,
+		expiresAt:          nowFn().Add(ttl),
+		now:                nowFn,
+		placeholderToPlain: make(map[string][]byte),
+		hashToPlaceholder:  make(map[[32]byte]string),
+	}, nil
+}
+
+func newSessionVault(format config.PlaceholderFormat, maxEntries int, tenantID, sessionID string, expiresAt time.Time, nowFn func() time.Time) (*EphemeralVault, error) {
+	if maxEntries <= 0 {
+		maxEntries = 10000
+	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return nil, fmt.Errorf("generate session vault key: %w", err)
+	}
+	return &EphemeralVault{
+		format:             format,
+		maxEntries:         maxEntries,
+		key:                key,
+		tenantID:           tenantID,
+		sessionID:          sessionID,
+		expiresAt:          expiresAt,
+		now:                nowFn,
 		placeholderToPlain: make(map[string][]byte),
 		hashToPlaceholder:  make(map[[32]byte]string),
 	}, nil
@@ -71,6 +115,11 @@ func (v *EphemeralVault) Put(entityType string, plain []byte) (string, error) {
 	if v.closed {
 		return "", ErrVaultClosed
 	}
+	if !v.expiresAt.IsZero() && !v.now().Before(v.expiresAt) {
+		v.zeroLocked()
+		v.closed = true
+		return "", ErrVaultExpired
+	}
 
 	digest := v.computeHMAC(entityType, plain, 0)
 	if existing, ok := v.hashToPlaceholder[digest]; ok {
@@ -81,19 +130,27 @@ func (v *EphemeralVault) Put(entityType string, plain []byte) (string, error) {
 		return "", ErrVaultCapacity
 	}
 
-	// Derive a deterministic 8-hex (32-bit) short ID; probe with counter on collision.
 	var placeholder string
-	for attempt := byte(0); attempt < 255; attempt++ {
-		d := digest
-		if attempt > 0 {
-			d = v.computeHMAC(entityType, plain, attempt)
+	switch v.format {
+	case config.FormatSectionSeq:
+		v.seq++
+		placeholder = FormatSeqPlaceholder(v.seq)
+	case config.FormatSectionHex:
+		// Derive a 32-bit (8 lowercase hex) random HMAC tag; probe with counter on collision.
+		for attempt := byte(0); attempt < 255; attempt++ {
+			d := digest
+			if attempt > 0 {
+				d = v.computeHMAC(entityType, plain, attempt)
+			}
+			hex8 := hex.EncodeToString(d[:4])
+			candidate := FormatHexPlaceholder(hex8)
+			if _, collision := v.placeholderToPlain[candidate]; !collision {
+				placeholder = candidate
+				break
+			}
 		}
-		hex8 := hex.EncodeToString(d[:4])
-		candidate := FormatPlaceholder(v.format, entityType, hex8)
-		if _, collision := v.placeholderToPlain[candidate]; !collision {
-			placeholder = candidate
-			break
-		}
+	default:
+		return "", fmt.Errorf("unsupported vault placeholder format %q", v.format)
 	}
 	if placeholder == "" {
 		return "", ErrVaultCapacity
@@ -111,17 +168,24 @@ func (v *EphemeralVault) Put(entityType string, plain []byte) (string, error) {
 // Lookup returns a copy of the stored plaintext bytes for placeholder.
 func (v *EphemeralVault) Lookup(placeholder string) ([]byte, bool) {
 	v.mu.RLock()
-	defer v.mu.RUnlock()
-
 	if v.closed {
+		v.mu.RUnlock()
+		return nil, false
+	}
+	expired := !v.expiresAt.IsZero() && !v.now().Before(v.expiresAt)
+	if expired {
+		v.mu.RUnlock()
+		v.Close()
 		return nil, false
 	}
 	plain, ok := v.placeholderToPlain[placeholder]
 	if !ok {
+		v.mu.RUnlock()
 		return nil, false
 	}
 	out := make([]byte, len(plain))
 	copy(out, plain)
+	v.mu.RUnlock()
 	return out, true
 }
 
@@ -155,8 +219,17 @@ func (v *EphemeralVault) zeroLocked() {
 	v.key = nil
 }
 
+// computeHMAC computes HMAC-SHA256(key, tenant_id || session_id || entityType || plain).
 func (v *EphemeralVault) computeHMAC(entityType string, plain []byte, attempt byte) [32]byte {
 	mac := hmac.New(sha256.New, v.key)
+	if v.tenantID != "" {
+		mac.Write([]byte(v.tenantID))
+		mac.Write([]byte{0})
+	}
+	if v.sessionID != "" {
+		mac.Write([]byte(v.sessionID))
+		mac.Write([]byte{0})
+	}
 	mac.Write([]byte(entityType))
 	mac.Write([]byte{0})
 	mac.Write(plain)
@@ -188,7 +261,7 @@ func (h *sessionVaultHandle) Lookup(placeholder string) ([]byte, bool) {
 }
 func (h *sessionVaultHandle) Close() {}
 
-// SessionManager manages opt-in, tenant-isolated, bounded-LRU, TTL-expiring RAM vaults.
+// SessionManager manages opt-in, tenant-isolated, bounded-LRU, absolute-TTL RAM vaults.
 type SessionManager struct {
 	mu                   sync.Mutex
 	format               config.PlaceholderFormat
@@ -207,6 +280,7 @@ type SessionManager struct {
 }
 
 // NewSessionManager creates a bounded session vault manager with a background reaper.
+// Session TTL is strictly absolute (non-sliding).
 func NewSessionManager(
 	format config.PlaceholderFormat,
 	ttl time.Duration,
@@ -238,12 +312,17 @@ func NewSessionManager(
 
 // GetOrCreate returns the tenant-scoped session vault for (tenantID, sessionID).
 // Cross-tenant isolation is strictly enforced via composite key tenantID + "\x00" + sessionID.
+// Both tenantID and sessionID are mandatory (no "default" tenant fallback).
+// Session TTL is absolute: expiresAt is set on creation and is NEVER extended on access.
 func (sm *SessionManager) GetOrCreate(tenantID, sessionID string) (Store, error) {
+	if tenantID == "" {
+		return nil, ErrInvalidTenant
+	}
 	if sessionID == "" {
 		return nil, ErrInvalidSession
 	}
-	if tenantID == "" {
-		tenantID = "default"
+	if sm.format != config.FormatSectionHex {
+		return nil, ErrInvalidSessionFormat
 	}
 	compositeKey := tenantID + "\x00" + sessionID
 
@@ -253,7 +332,7 @@ func (sm *SessionManager) GetOrCreate(tenantID, sessionID string) (Store, error)
 	now := sm.now()
 	if entry, ok := sm.sessions[compositeKey]; ok {
 		if now.Before(entry.expiresAt) {
-			entry.expiresAt = now.Add(sm.ttl)
+			// Absolute TTL: do NOT extend entry.expiresAt on access.
 			sm.lru.MoveToFront(entry.elem)
 			return &sessionVaultHandle{vault: entry.vault}, nil
 		}
@@ -268,14 +347,15 @@ func (sm *SessionManager) GetOrCreate(tenantID, sessionID string) (Store, error)
 		sm.evictLocked(oldest.Value.(*sessionEntry))
 	}
 
-	v, err := NewEphemeral(sm.format, sm.maxEntriesPerSession)
+	expiresAt := now.Add(sm.ttl)
+	v, err := newSessionVault(sm.format, sm.maxEntriesPerSession, tenantID, sessionID, expiresAt, sm.now)
 	if err != nil {
 		return nil, err
 	}
 	entry := &sessionEntry{
 		compositeKey: compositeKey,
 		vault:        v,
-		expiresAt:    now.Add(sm.ttl),
+		expiresAt:    expiresAt,
 	}
 	entry.elem = sm.lru.PushFront(entry)
 	sm.sessions[compositeKey] = entry
