@@ -9,12 +9,30 @@ import (
 	"time"
 
 	"compliance-gateway/gateway/internal/config"
+	"compliance-gateway/gateway/internal/policy"
 	"compliance-gateway/gateway/internal/vault"
 )
 
 // ErrFailClosed is returned whenever redaction errors, panics, or exceeds its deadline.
 // Callers MUST abort and return HTTP 503 — NEVER forward unredacted payloads upstream.
 var ErrFailClosed = errors.New("redaction failed closed")
+
+// ErrBlocked is returned when a policy rule with action BLOCK matches (e.g. credentials/secrets).
+// Callers MUST abort and return HTTP 422 without forwarding anything upstream.
+var ErrBlocked = errors.New("request blocked by redaction policy")
+
+// BlockedError carries the blocked canonical entity category (never the raw secret value).
+type BlockedError struct {
+	EntityType string
+}
+
+func (e *BlockedError) Error() string {
+	return fmt.Sprintf("request blocked by policy: %s detected", e.EntityType)
+}
+
+func (e *BlockedError) Unwrap() error {
+	return ErrBlocked
+}
 
 // CountKey tracks redaction metrics by (EntityType, Mode).
 type CountKey struct {
@@ -24,23 +42,41 @@ type CountKey struct {
 
 // Result holds the redacted text and structured redaction counts (metadata only).
 type Result struct {
-	Text          string
-	Counts        map[CountKey]int
-	TotalRedacted int
+	Text              string
+	Counts            map[CountKey]int
+	ByType            map[string]int
+	TotalRedacted     int
+	IrreversibleCount int
+	ReversibleCount   int
+	AuditOnlyCount    int
+	TierDeterministic int
+	TierExactLiteral  int
+	TierNER           int
 }
 
-// Pipeline executes Tier 1 deterministic redaction with strict fail-closed guarantees.
+// Pipeline executes Tier 1 deterministic redaction with strict fail-closed & policy enforcement.
 type Pipeline struct {
 	timeout    time.Duration
 	tenantAC   map[string]*AhoCorasick
 	ner        NERDetector
-	beforeHook func(ctx context.Context) error // Optional test hook for simulating errors/timeouts/panics
+	policy     *policy.ActivePolicy
+	beforeHook func(ctx context.Context) error
 }
 
-// NewPipeline compiles per-tenant Aho-Corasick dictionaries and prepares the redaction pipeline.
+// NewPipeline compiles per-tenant Aho-Corasick dictionaries and prepares the redaction pipeline
+// using the default embedded hipaa-strict policy.
 func NewPipeline(timeout time.Duration, dicts map[string]config.TenantDictionary, ner NERDetector) *Pipeline {
+	pol, _ := policy.LoadDefault("hipaa-strict")
+	return NewPipelineWithPolicy(timeout, dicts, ner, pol)
+}
+
+// NewPipelineWithPolicy constructs a Pipeline bound to a specific validated ActivePolicy.
+func NewPipelineWithPolicy(timeout time.Duration, dicts map[string]config.TenantDictionary, ner NERDetector, pol *policy.ActivePolicy) *Pipeline {
 	if timeout <= 0 {
 		timeout = 250 * time.Millisecond
+	}
+	if pol == nil {
+		pol, _ = policy.LoadDefault("hipaa-strict")
 	}
 	compiled := make(map[string]*AhoCorasick, len(dicts))
 	for tenant, d := range dicts {
@@ -52,7 +88,13 @@ func NewPipeline(timeout time.Duration, dicts map[string]config.TenantDictionary
 		timeout:  timeout,
 		tenantAC: compiled,
 		ner:      ner,
+		policy:   pol,
 	}
+}
+
+// Policy returns the active policy bound to this pipeline.
+func (p *Pipeline) Policy() *policy.ActivePolicy {
+	return p.policy
 }
 
 // SetBeforeHook installs an optional hook invoked inside the fail-closed boundary (for testing).
@@ -60,11 +102,15 @@ func (p *Pipeline) SetBeforeHook(fn func(ctx context.Context) error) {
 	p.beforeHook = fn
 }
 
-// Redact normalizes, escapes spoofed placeholders, detects, resolves overlaps, and replaces spans.
-// Any error, panic, or context deadline returns an error wrapping ErrFailClosed.
+// Redact normalizes, escapes spoofed placeholders, detects, applies policy actions,
+// resolves overlaps, and replaces spans. Any error, panic, or deadline returns ErrFailClosed.
+// Any BLOCK match returns *BlockedError (wrapping ErrBlocked).
 func (p *Pipeline) Redact(ctx context.Context, tenantID, input string, store vault.Store) (res Result, err error) {
 	if store == nil {
 		return Result{}, fmt.Errorf("%w: nil vault store", ErrFailClosed)
+	}
+	if p.policy == nil {
+		return Result{}, fmt.Errorf("%w: nil redaction policy", ErrFailClosed)
 	}
 
 	rctx, cancel := context.WithTimeout(ctx, p.timeout)
@@ -91,7 +137,7 @@ func (p *Pipeline) Redact(ctx context.Context, tenantID, input string, store vau
 	}
 
 	if input == "" {
-		return Result{Text: "", Counts: map[CountKey]int{}}, nil
+		return Result{Text: "", Counts: map[CountKey]int{}, ByType: map[string]int{}}, nil
 	}
 
 	// Step 1: Pre-detection normalization (strip zero-width/invisible + Unicode NFKC).
@@ -100,13 +146,13 @@ func (p *Pipeline) Redact(ctx context.Context, tenantID, input string, store vau
 		return Result{}, fmt.Errorf("%w: %v", ErrFailClosed, err)
 	}
 
-	// Step 2: Pre-scan placeholder-spoofing escape.
+	// Step 2: Pre-scan placeholder-spoofing escape across ALL placeholder syntaxes.
 	escaped := EscapeSpoofedPlaceholders(normalized, store.Format())
 	if err := rctx.Err(); err != nil {
 		return Result{}, fmt.Errorf("%w: %v", ErrFailClosed, err)
 	}
 
-	// Step 3: Extract candidate spans (Irreversible + Tenant AC + Healthcare/PII + optional NER).
+	// Step 3: Extract candidate spans.
 	var candidates []Span
 	candidates = append(candidates, extractIrreversible(escaped)...)
 	if err := rctx.Err(); err != nil {
@@ -126,100 +172,148 @@ func (p *Pipeline) Redact(ctx context.Context, tenantID, input string, store vau
 		if nerErr != nil {
 			return Result{}, fmt.Errorf("%w: ner: %v", ErrFailClosed, nerErr)
 		}
+		for i := range nerSpans {
+			nerSpans[i].Tier = "ner"
+		}
 		candidates = append(candidates, nerSpans...)
 	}
 
-	if len(candidates) == 0 {
-		return Result{Text: escaped, Counts: map[CountKey]int{}}, nil
+	// Apply policy action mapping to every candidate span.
+	filtered := make([]Span, 0, len(candidates))
+	for _, sp := range candidates {
+		if act, ok := p.policy.ActionFor(sp.EntityType); ok {
+			sp.Mode = Mode(act)
+			if sp.Mode == ModeBlock {
+				sp.Priority = PriorityBlock
+			}
+		}
+		if sp.Mode == ModeAllow {
+			continue
+		}
+		filtered = append(filtered, sp)
 	}
 
-	// Step 4: Deterministic overlap resolution.
-	chosen := resolveOverlaps(candidates)
+	if len(filtered) == 0 {
+		return Result{Text: escaped, Counts: map[CountKey]int{}, ByType: map[string]int{}}, nil
+	}
 
-	// Step 5: Replace spans in ascending byte order.
+	selected := resolveOverlaps(filtered)
+
+	// Check for any BLOCK span first (strict fail-fast before forwarding or vaulting).
+	for _, sp := range selected {
+		if sp.Mode == ModeBlock {
+			return Result{}, &BlockedError{EntityType: sp.EntityType}
+		}
+	}
+
+	counts := make(map[CountKey]int)
+	byType := make(map[string]int)
 	var out strings.Builder
 	out.Grow(len(escaped))
-	counts := make(map[CountKey]int)
-	cursor := 0
 
-	for _, sp := range chosen {
+	cursor := 0
+	total := 0
+	irrev := 0
+	rev := 0
+	auditOnly := 0
+	tierDet := 0
+	tierExact := 0
+	tierNER := 0
+
+	for _, sp := range selected {
 		if err := rctx.Err(); err != nil {
 			return Result{}, fmt.Errorf("%w: %v", ErrFailClosed, err)
 		}
-		if sp.Start < cursor {
+		if sp.Start < cursor || sp.End > len(escaped) || sp.Start >= sp.End {
 			continue
 		}
 		out.WriteString(escaped[cursor:sp.Start])
 
-		var replacement string
-		if sp.Mode == ModeIrreversible {
-			// NEVER stored in vault.
-			replacement = fmt.Sprintf("[REDACTED:%s]", sp.EntityType)
-		} else {
-			literal := []byte(escaped[sp.Start:sp.End])
-			tok, putErr := store.Put(sp.EntityType, literal)
-			clear(literal)
+		rawVal := escaped[sp.Start:sp.End]
+		switch sp.Mode {
+		case ModeIrreversible:
+			out.WriteString("[[PII:" + sp.EntityType + "_REDACTED]]")
+			irrev++
+			total++
+		case ModeReversible:
+			tok, putErr := store.Put(sp.EntityType, []byte(rawVal))
 			if putErr != nil {
 				return Result{}, fmt.Errorf("%w: vault put: %v", ErrFailClosed, putErr)
 			}
-			replacement = tok
+			out.WriteString(tok)
+			rev++
+			total++
+		case ModeAuditOnly:
+			out.WriteString(rawVal)
+			auditOnly++
+		default:
+			out.WriteString(rawVal)
 		}
-		out.WriteString(replacement)
+
 		counts[CountKey{EntityType: sp.EntityType, Mode: sp.Mode}]++
-		res.TotalRedacted++
+		byType[sp.EntityType]++
+		switch sp.Tier {
+		case "exact_literal":
+			tierExact++
+		case "ner":
+			tierNER++
+		default:
+			tierDet++
+		}
 		cursor = sp.End
 	}
 	out.WriteString(escaped[cursor:])
 
-	res.Text = out.String()
-	res.Counts = counts
-	return res, nil
+	return Result{
+		Text:              out.String(),
+		Counts:            counts,
+		ByType:            byType,
+		TotalRedacted:     total,
+		IrreversibleCount: irrev,
+		ReversibleCount:   rev,
+		AuditOnlyCount:    auditOnly,
+		TierDeterministic: tierDet,
+		TierExactLiteral:  tierExact,
+		TierNER:           tierNER,
+	}, nil
 }
 
-// resolveOverlaps enforces:
-// 1. REDACT_IRREVERSIBLE strictly beats REDACT_REVERSIBLE on any overlap (secrets never enter the vault).
-// 2. Within the same mode, longest match wins.
-// 3. Ties break by higher Priority, then earliest Start.
+// resolveOverlaps picks non-overlapping spans, preferring:
+// 1) Higher priority (BLOCK > REDACT_IRREVERSIBLE > TenantDict > Healthcare > GeneralPII > NER)
+// 2) Longer span length
+// 3) Earlier start offset
 func resolveOverlaps(spans []Span) []Span {
-	sorted := make([]Span, len(spans))
-	copy(sorted, spans)
+	ordered := make([]Span, len(spans))
+	copy(ordered, spans)
 
-	sort.Slice(sorted, func(i, j int) bool {
-		iIrr := sorted[i].Mode == ModeIrreversible
-		jIrr := sorted[j].Mode == ModeIrreversible
-		if iIrr != jIrr {
-			return iIrr
+	sort.Slice(ordered, func(i, j int) bool {
+		if ordered[i].Priority != ordered[j].Priority {
+			return ordered[i].Priority > ordered[j].Priority
 		}
-		li := sorted[i].End - sorted[i].Start
-		lj := sorted[j].End - sorted[j].Start
-		if li != lj {
-			return li > lj
+		lenI := ordered[i].End - ordered[i].Start
+		lenJ := ordered[j].End - ordered[j].Start
+		if lenI != lenJ {
+			return lenI > lenJ
 		}
-		if sorted[i].Priority != sorted[j].Priority {
-			return sorted[i].Priority > sorted[j].Priority
-		}
-		return sorted[i].Start < sorted[j].Start
+		return ordered[i].Start < ordered[j].Start
 	})
 
-	accepted := make([]Span, 0, len(sorted))
-	for _, cand := range sorted {
-		if cand.End <= cand.Start {
-			continue
-		}
+	selected := make([]Span, 0, len(ordered))
+	for _, cand := range ordered {
 		overlaps := false
-		for _, acc := range accepted {
-			if cand.Start < acc.End && acc.Start < cand.End {
+		for _, kept := range selected {
+			if cand.Start < kept.End && cand.End > kept.Start {
 				overlaps = true
 				break
 			}
 		}
 		if !overlaps {
-			accepted = append(accepted, cand)
+			selected = append(selected, cand)
 		}
 	}
 
-	sort.Slice(accepted, func(i, j int) bool {
-		return accepted[i].Start < accepted[j].Start
+	sort.Slice(selected, func(i, j int) bool {
+		return selected[i].Start < selected[j].Start
 	})
-	return accepted
+	return selected
 }

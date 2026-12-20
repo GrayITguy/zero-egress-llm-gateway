@@ -1,0 +1,97 @@
+name: Gateway CI & Zero-CVE Gate
+
+on:
+  push:
+    branches: ["main", "fix/*"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  test-build-cve-gate:
+    name: Go Test, Fuzz, Static Build & Zero Listed NVD CVE Gate
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: gateway
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go 1.27.5
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.5"
+          cache-dependency-path: gateway/go.sum
+
+      - name: Verify Go modules
+        run: go mod verify
+
+      - name: Run unit & race tests
+        run: go test -race -count=1 ./...
+
+      - name: Run SSE 1-byte holdback fuzzer (10s)
+        run: go test -fuzz=FuzzSSEReInjector -fuzztime=10s ./internal/sse/...
+
+      - name: Build static binaries (CGO_ENABLED=0, default + onnx tag)
+        run: |
+          mkdir -p bin
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -buildid=" -o bin/gateway ./cmd/gateway
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -buildid=" -o bin/gateway-audit-verify ./cmd/gateway-audit-verify
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags onnx -trimpath -ldflags="-s -w -buildid=" ./...
+
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+
+      - name: Run govulncheck (source + test + binaries)
+        run: |
+          govulncheck -test ./...
+          govulncheck -mode=binary -scan=module ./bin/gateway
+          govulncheck -mode=binary -scan=module ./bin/gateway-audit-verify
+
+      - name: Install Trivy
+        run: |
+          curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
+
+      - name: Forbid .trivyignore
+        working-directory: .
+        run: |
+          if find . -name ".trivyignore" | grep -q .; then
+            echo "ERROR: .trivyignore is forbidden by Zero Listed NIST NVD CVE Gate." >&2
+            exit 1
+          fi
+
+      - name: Run Trivy filesystem scan (NVD all severities, no ignores)
+        run: |
+          trivy fs             --scanners vuln             --vuln-severity-source nvd             --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL             --ignore-unfixed=false             --ignorefile /dev/null             --exit-code 1             .
+
+      - name: Build Docker image
+        run: docker build -t compliance-gateway:ci .
+
+      - name: Run Trivy container image scan (NVD all severities, no ignores)
+        run: |
+          trivy image             --scanners vuln             --vuln-severity-source nvd             --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL             --ignore-unfixed=false             --ignorefile /dev/null             --exit-code 1             compliance-gateway:ci
+
+      - name: Generate CycloneDX SBOM with Syft & scan SBOM with Trivy
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sudo sh -s -- -b /usr/local/bin
+          syft compliance-gateway:ci -o cyclonedx-json=sbom.cdx.json
+          test -s sbom.cdx.json
+          trivy sbom             --vuln-severity-source nvd             --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL             --ignore-unfixed=false             --ignorefile /dev/null             --exit-code 1             sbom.cdx.json
+
+      - name: Upload CycloneDX SBOM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gateway-sbom-cyclonedx
+          path: gateway/sbom.cdx.json
+
+      - name: Run gitleaks secret scan
+        working-directory: .
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

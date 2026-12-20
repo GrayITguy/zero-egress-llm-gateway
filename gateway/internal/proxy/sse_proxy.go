@@ -2,8 +2,10 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,13 +15,22 @@ import (
 	"compliance-gateway/gateway/internal/vault"
 )
 
+var (
+	ErrSSELineTooLong = errors.New("upstream SSE line exceeds max_sse_line_bytes")
+	ErrInvalidSSEData = errors.New("upstream SSE data line is not valid JSON")
+)
+
 func streamSSE(
 	ctx context.Context,
 	provider Provider,
 	upstream io.Reader,
 	w http.ResponseWriter,
 	store vault.Store,
-) error {
+	maxLineBytes int,
+) (int, error) {
+	if maxLineBytes <= 0 {
+		maxLineBytes = 1 << 20
+	}
 	flusher, _ := w.(http.Flusher)
 	reader := bufio.NewReaderSize(upstream, 32*1024)
 	sr := sse.NewStreamReInjector(store.Format(), store.Lookup)
@@ -37,11 +48,15 @@ func streamSSE(
 	for {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return sr.TotalRehydrated(), ctx.Err()
 		default:
 		}
 
-		line, err := reader.ReadString('\n')
+		line, eof, err := readBoundedSSELine(reader, maxLineBytes)
+		if err != nil {
+			return sr.TotalRehydrated(), err
+		}
+
 		if len(line) > 0 {
 			trimmed := strings.TrimRight(line, "\r\n")
 			newline := line[len(trimmed):]
@@ -52,56 +67,92 @@ func streamSSE(
 			if strings.HasPrefix(trimmed, "data:") {
 				payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
 				if payload == "[DONE]" {
-					if err := emitRemainingOpenAIFlush(sr, writeLine); err != nil {
-						return err
+					if err := emitRemainingGenericFlush(provider, sr, writeLine); err != nil {
+						return sr.TotalRehydrated(), err
 					}
 					if err := writeLine(line); err != nil {
-						return err
+						return sr.TotalRehydrated(), err
+					}
+					continue
+				}
+				if payload == "" {
+					if err := writeLine(line); err != nil {
+						return sr.TotalRehydrated(), err
 					}
 					continue
 				}
 
-				rewritten, extraLines := rewriteSSEData(provider, payload, sr)
+				rewritten, extraLines, parseErr := rewriteSSEData(provider, payload, sr)
+				if parseErr != nil {
+					// Fail-closed: never forward unverified / non-JSON data: lines blindly.
+					return sr.TotalRehydrated(), parseErr
+				}
 				for _, extra := range extraLines {
 					if err := writeLine(extra); err != nil {
-						return err
+						return sr.TotalRehydrated(), err
 					}
 				}
 				if err := writeLine("data: " + rewritten + newline); err != nil {
-					return err
+					return sr.TotalRehydrated(), err
 				}
 			} else {
 				if err := writeLine(line); err != nil {
-					return err
+					return sr.TotalRehydrated(), err
 				}
 			}
 		}
 
-		if err != nil {
-			if err == io.EOF {
-				_ = emitRemainingGenericFlush(provider, sr, writeLine)
-				return nil
-			}
-			return err
+		if eof {
+			_ = emitRemainingGenericFlush(provider, sr, writeLine)
+			return sr.TotalRehydrated(), nil
 		}
 	}
 }
 
-func rewriteSSEData(provider Provider, payload string, sr *sse.StreamReInjector) (string, []string) {
+func readBoundedSSELine(r *bufio.Reader, maxBytes int) (string, bool, error) {
+	var buf []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(frag) > 0 {
+			if len(buf)+len(frag) > maxBytes {
+				return "", false, ErrSSELineTooLong
+			}
+			buf = append(buf, frag...)
+		}
+		if err == nil {
+			return string(buf), false, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			if len(buf) >= maxBytes {
+				return "", false, ErrSSELineTooLong
+			}
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			return string(buf), true, nil
+		}
+		return "", false, err
+	}
+}
+
+func rewriteSSEData(provider Provider, payload string, sr *sse.StreamReInjector) (string, []string, error) {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(payload), &top); err != nil {
-		return payload, nil
+		return "", nil, fmt.Errorf("%w: %v", ErrInvalidSSEData, err)
 	}
 
 	switch provider {
 	case ProviderOpenAIChat:
-		return rewriteOpenAIChatChunk(top, payload, sr)
+		rw, extra := rewriteOpenAIChatChunk(top, payload, sr)
+		return rw, extra, nil
 	case ProviderOpenAIResponses:
-		return rewriteOpenAIResponsesChunk(top, payload, sr)
+		rw, extra := rewriteOpenAIResponsesChunk(top, payload, sr)
+		return rw, extra, nil
 	case ProviderAnthropic:
-		return rewriteAnthropicChunk(top, payload, sr)
+		rw, extra := rewriteAnthropicChunk(top, payload, sr)
+		return rw, extra, nil
 	default:
-		return payload, nil
+		return payload, nil, nil
 	}
 }
 
@@ -140,14 +191,14 @@ func rewriteOpenAIChatChunk(top map[string]json.RawMessage, orig string, sr *sse
 						if finished {
 							out += sr.FlushKey(contentKey)
 						}
-						if b, err := json.Marshal(out); err == nil {
+						if b, err := marshalNoEscape(out); err == nil {
 							delta["content"] = b
 							changed = true
 						}
 					}
 				} else if finished {
 					if rem := sr.FlushKey(contentKey); rem != "" {
-						if b, err := json.Marshal(rem); err == nil {
+						if b, err := marshalNoEscape(rem); err == nil {
 							delta["content"] = b
 							changed = true
 						}
@@ -177,9 +228,9 @@ func rewriteOpenAIChatChunk(top map[string]json.RawMessage, orig string, sr *sse
 											if finished {
 												out += sr.FlushKey(toolKey)
 											}
-											if b, err := json.Marshal(out); err == nil {
+											if b, err := marshalNoEscape(out); err == nil {
 												fnObj["arguments"] = b
-												if fb, err := json.Marshal(fnObj); err == nil {
+												if fb, err := marshalNoEscape(fnObj); err == nil {
 													call["function"] = fb
 													changed = true
 												}
@@ -188,32 +239,32 @@ func rewriteOpenAIChatChunk(top map[string]json.RawMessage, orig string, sr *sse
 									}
 								}
 							}
-							if cb, err := json.Marshal(call); err == nil {
+							if cb, err := marshalNoEscape(call); err == nil {
 								calls[j] = cb
 							}
 						}
-						if tcb, err := json.Marshal(calls); err == nil {
+						if tcb, err := marshalNoEscape(calls); err == nil {
 							delta["tool_calls"] = tcb
 						}
 					}
 				}
 
-				if db, err := json.Marshal(delta); err == nil {
+				if db, err := marshalNoEscape(delta); err == nil {
 					c["delta"] = db
 				}
 			}
 		}
-		if cb, err := json.Marshal(c); err == nil {
+		if cb, err := marshalNoEscape(c); err == nil {
 			choices[i] = cb
 		}
 	}
 	if !changed {
 		return orig, nil
 	}
-	if b, err := json.Marshal(choices); err == nil {
+	if b, err := marshalNoEscape(choices); err == nil {
 		top["choices"] = b
 	}
-	out, err := json.Marshal(top)
+	out, err := marshalNoEscape(top)
 	if err != nil {
 		return orig, nil
 	}
@@ -241,9 +292,9 @@ func rewriteOpenAIResponsesChunk(top map[string]json.RawMessage, orig string, sr
 			if err := json.Unmarshal(dRaw, &s); err == nil {
 				key := fmt.Sprintf("resp:%d:%d:text", outIdx, contentIdx)
 				out := sr.Feed(key, false, s)
-				if b, err := json.Marshal(out); err == nil {
+				if b, err := marshalNoEscape(out); err == nil {
 					top["delta"] = b
-					if res, err := json.Marshal(top); err == nil {
+					if res, err := marshalNoEscape(top); err == nil {
 						return string(res), nil
 					}
 				}
@@ -255,9 +306,9 @@ func rewriteOpenAIResponsesChunk(top map[string]json.RawMessage, orig string, sr
 			if err := json.Unmarshal(dRaw, &s); err == nil {
 				key := fmt.Sprintf("resp:%d:args", outIdx)
 				out := sr.Feed(key, true, s)
-				if b, err := json.Marshal(out); err == nil {
+				if b, err := marshalNoEscape(out); err == nil {
 					top["delta"] = b
-					if res, err := json.Marshal(top); err == nil {
+					if res, err := marshalNoEscape(top); err == nil {
 						return string(res), nil
 					}
 				}
@@ -267,7 +318,7 @@ func rewriteOpenAIResponsesChunk(top map[string]json.RawMessage, orig string, sr
 		key := fmt.Sprintf("resp:%d:%d:text", outIdx, contentIdx)
 		var extra []string
 		if rem := sr.FlushKey(key); rem != "" {
-			ev, _ := json.Marshal(map[string]any{
+			ev, _ := marshalNoEscape(map[string]any{
 				"type":          "response.output_text.delta",
 				"output_index":  outIdx,
 				"content_index": contentIdx,
@@ -280,7 +331,7 @@ func rewriteOpenAIResponsesChunk(top map[string]json.RawMessage, orig string, sr
 		key := fmt.Sprintf("resp:%d:args", outIdx)
 		var extra []string
 		if rem := sr.FlushKey(key); rem != "" {
-			ev, _ := json.Marshal(map[string]any{
+			ev, _ := marshalNoEscape(map[string]any{
 				"type":         "response.function_call_arguments.delta",
 				"output_index": outIdx,
 				"delta":        rem,
@@ -323,11 +374,11 @@ func rewriteAnthropicChunk(top map[string]json.RawMessage, orig string, sr *sse.
 				if err := json.Unmarshal(tRaw, &s); err == nil {
 					key := fmt.Sprintf("block:%d:text", idx)
 					out := sr.Feed(key, false, s)
-					if b, err := json.Marshal(out); err == nil {
+					if b, err := marshalNoEscape(out); err == nil {
 						delta["text"] = b
-						if db, err := json.Marshal(delta); err == nil {
+						if db, err := marshalNoEscape(delta); err == nil {
 							top["delta"] = db
-							if res, err := json.Marshal(top); err == nil {
+							if res, err := marshalNoEscape(top); err == nil {
 								return string(res), nil
 							}
 						}
@@ -340,11 +391,11 @@ func rewriteAnthropicChunk(top map[string]json.RawMessage, orig string, sr *sse.
 				if err := json.Unmarshal(pRaw, &s); err == nil {
 					key := fmt.Sprintf("block:%d:json", idx)
 					out := sr.Feed(key, true, s)
-					if b, err := json.Marshal(out); err == nil {
+					if b, err := marshalNoEscape(out); err == nil {
 						delta["partial_json"] = b
-						if db, err := json.Marshal(delta); err == nil {
+						if db, err := marshalNoEscape(delta); err == nil {
 							top["delta"] = db
-							if res, err := json.Marshal(top); err == nil {
+							if res, err := marshalNoEscape(top); err == nil {
 								return string(res), nil
 							}
 						}
@@ -355,7 +406,7 @@ func rewriteAnthropicChunk(top map[string]json.RawMessage, orig string, sr *sse.
 	case "content_block_stop":
 		var extra []string
 		if rem := sr.FlushKey(fmt.Sprintf("block:%d:text", idx)); rem != "" {
-			ev, _ := json.Marshal(map[string]any{
+			ev, _ := marshalNoEscape(map[string]any{
 				"type":  "content_block_delta",
 				"index": idx,
 				"delta": map[string]any{"type": "text_delta", "text": rem},
@@ -363,7 +414,7 @@ func rewriteAnthropicChunk(top map[string]json.RawMessage, orig string, sr *sse.
 			extra = append(extra, "event: content_block_delta\ndata: "+string(ev)+"\n\n")
 		}
 		if rem := sr.FlushKey(fmt.Sprintf("block:%d:json", idx)); rem != "" {
-			ev, _ := json.Marshal(map[string]any{
+			ev, _ := marshalNoEscape(map[string]any{
 				"type":  "content_block_delta",
 				"index": idx,
 				"delta": map[string]any{"type": "input_json_delta", "partial_json": rem},
@@ -382,7 +433,7 @@ func emitRemainingOpenAIFlush(sr *sse.StreamReInjector, writeLine func(string) e
 		}
 		var choiceIdx, toolIdx int
 		if _, err := fmt.Sscanf(k, "choice:%d:tool:%d", &choiceIdx, &toolIdx); err == nil {
-			ev, _ := json.Marshal(map[string]any{
+			ev, _ := marshalNoEscape(map[string]any{
 				"choices": []any{
 					map[string]any{
 						"index": choiceIdx,
@@ -403,7 +454,7 @@ func emitRemainingOpenAIFlush(sr *sse.StreamReInjector, writeLine func(string) e
 			continue
 		}
 		if _, err := fmt.Sscanf(k, "choice:%d:content", &choiceIdx); err == nil {
-			ev, _ := json.Marshal(map[string]any{
+			ev, _ := marshalNoEscape(map[string]any{
 				"choices": []any{
 					map[string]any{
 						"index": choiceIdx,
@@ -419,9 +470,88 @@ func emitRemainingOpenAIFlush(sr *sse.StreamReInjector, writeLine func(string) e
 	return nil
 }
 
-func emitRemainingGenericFlush(provider Provider, sr *sse.StreamReInjector, writeLine func(string) error) error {
-	if provider == ProviderOpenAIChat {
-		return emitRemainingOpenAIFlush(sr, writeLine)
+func emitRemainingAnthropicFlush(sr *sse.StreamReInjector, writeLine func(string) error) error {
+	for k, rem := range sr.FlushAll() {
+		if rem == "" {
+			continue
+		}
+		var idx int
+		if _, err := fmt.Sscanf(k, "block:%d:text", &idx); err == nil {
+			ev, _ := marshalNoEscape(map[string]any{
+				"type":  "content_block_delta",
+				"index": idx,
+				"delta": map[string]any{"type": "text_delta", "text": rem},
+			})
+			if err := writeLine("event: content_block_delta\ndata: " + string(ev) + "\n\n"); err != nil {
+				return err
+			}
+			continue
+		}
+		if _, err := fmt.Sscanf(k, "block:%d:json", &idx); err == nil {
+			ev, _ := marshalNoEscape(map[string]any{
+				"type":  "content_block_delta",
+				"index": idx,
+				"delta": map[string]any{"type": "input_json_delta", "partial_json": rem},
+			})
+			if err := writeLine("event: content_block_delta\ndata: " + string(ev) + "\n\n"); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
+}
+
+func emitRemainingOpenAIResponsesFlush(sr *sse.StreamReInjector, writeLine func(string) error) error {
+	for k, rem := range sr.FlushAll() {
+		if rem == "" {
+			continue
+		}
+		var outIdx, contentIdx int
+		if _, err := fmt.Sscanf(k, "resp:%d:%d:text", &outIdx, &contentIdx); err == nil {
+			ev, _ := marshalNoEscape(map[string]any{
+				"type":          "response.output_text.delta",
+				"output_index":  outIdx,
+				"content_index": contentIdx,
+				"delta":         rem,
+			})
+			if err := writeLine("data: " + string(ev) + "\n\n"); err != nil {
+				return err
+			}
+			continue
+		}
+		if _, err := fmt.Sscanf(k, "resp:%d:args", &outIdx); err == nil {
+			ev, _ := marshalNoEscape(map[string]any{
+				"type":         "response.function_call_arguments.delta",
+				"output_index": outIdx,
+				"delta":        rem,
+			})
+			if err := writeLine("data: " + string(ev) + "\n\n"); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func emitRemainingGenericFlush(provider Provider, sr *sse.StreamReInjector, writeLine func(string) error) error {
+	switch provider {
+	case ProviderOpenAIChat:
+		return emitRemainingOpenAIFlush(sr, writeLine)
+	case ProviderOpenAIResponses:
+		return emitRemainingOpenAIResponsesFlush(sr, writeLine)
+	case ProviderAnthropic:
+		return emitRemainingAnthropicFlush(sr, writeLine)
+	default:
+		return nil
+	}
+}
+
+func marshalNoEscape(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n"), nil
 }

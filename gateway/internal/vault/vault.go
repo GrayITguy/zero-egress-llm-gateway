@@ -81,15 +81,15 @@ func (v *EphemeralVault) Put(entityType string, plain []byte) (string, error) {
 		return "", ErrVaultCapacity
 	}
 
-	// Derive a deterministic 4-hex short ID; probe with counter on 16-bit collision.
+	// Derive a deterministic 8-hex (32-bit) short ID; probe with counter on collision.
 	var placeholder string
 	for attempt := byte(0); attempt < 255; attempt++ {
 		d := digest
 		if attempt > 0 {
 			d = v.computeHMAC(entityType, plain, attempt)
 		}
-		hex4 := hex.EncodeToString(d[:2])
-		candidate := FormatPlaceholder(v.format, entityType, hex4)
+		hex8 := hex.EncodeToString(d[:4])
+		candidate := FormatPlaceholder(v.format, entityType, hex8)
 		if _, collision := v.placeholderToPlain[candidate]; !collision {
 			placeholder = candidate
 			break
@@ -342,7 +342,7 @@ func (sm *SessionManager) notifyCountLocked() {
 
 func (sm *SessionManager) reapLoop() {
 	defer close(sm.doneCh)
-	ticker := time.NewTicker(30 * time.Second)
+	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {

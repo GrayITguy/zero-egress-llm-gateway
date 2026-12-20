@@ -2,6 +2,14 @@
 # Zero persistence, zero telemetry, RAM-only ephemeral vault by default.
 
 listen_addr: ":8080"
+admin_listen_addr: "127.0.0.1:9090"
+policy_profile: "hipaa-strict"
+max_sse_line_bytes: 1048576
+allow_insecure_upstreams: false
+allowed_upstream_hosts:
+  - "api.openai.com"
+  - "api.anthropic.com"
+  - "generativelanguage.googleapis.com"
 
 # Upstream provider base URLs (overridable via OPENAI_UPSTREAM_URL / ANTHROPIC_UPSTREAM_URL)
 openai_upstream_url: "https://api.openai.com"
@@ -20,7 +28,7 @@ placeholder_format: "angle"
 
 # Opt-in session mode (only active when X-Gateway-Session-Id header is sent).
 # Strictly clamped to [15m, 60m]; explicitly zeroed in RAM on eviction/expiry/shutdown.
-session_ttl: 30m
+session_ttl: 60s # Hard cap 120s per compliance spec
 max_sessions: 1000
 max_entries_per_session: 10000
 

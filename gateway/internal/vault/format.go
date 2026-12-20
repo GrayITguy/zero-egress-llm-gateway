@@ -7,19 +7,19 @@ import (
 	"compliance-gateway/gateway/internal/config"
 )
 
-// FormatPlaceholder renders a deterministic reversible placeholder token
-// for the configured ML Eval shootout format.
-func FormatPlaceholder(format config.PlaceholderFormat, entityType string, hex4 string) string {
+// FormatPlaceholder renders a deterministic 32-bit (8-hex) reversible placeholder token
+// for the configured pluggable placeholder format.
+func FormatPlaceholder(format config.PlaceholderFormat, entityType string, hex8 string) string {
 	switch format {
 	case config.FormatBracket:
 		et := sanitizeEntityType(entityType)
-		return fmt.Sprintf("[[PII_%s_%s]]", et, strings.ToUpper(hex4))
+		return fmt.Sprintf("[[PII_%s_%s]]", et, strings.ToUpper(hex8))
 	case config.FormatSection:
-		return fmt.Sprintf("§P%s", strings.ToLower(hex4))
+		return fmt.Sprintf("§P%s", strings.ToLower(hex8))
 	case config.FormatAngle:
 		fallthrough
 	default:
-		return fmt.Sprintf("<P:%s>", strings.ToLower(hex4))
+		return fmt.Sprintf("<P:%s>", strings.ToLower(hex8))
 	}
 }
 
