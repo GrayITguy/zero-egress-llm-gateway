@@ -250,8 +250,9 @@ func TestPipelineSendsOnlyPostTier1ProseToSidecar(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(NERBatchResponse{
 			Engine:      config.DefaultNERAllowedEngine,
-			ModelSHA256: config.DefaultNERExpectedModelSHA256,
-			Results:     []NERSegmentResult{{ID: 0, Spans: spans}},
+			ModelSHA256:   config.DefaultNERExpectedModelSHA256,
+			MinConfidence: func() *float64 { v := config.DefaultNERMinConfidence; return &v }(),
+			Results:       []NERSegmentResult{{ID: 0, Spans: spans}},
 		})
 	})
 

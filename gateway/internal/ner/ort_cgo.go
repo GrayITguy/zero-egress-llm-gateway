@@ -311,6 +311,11 @@ func (e *GLiNEREngine) ModelSHA256() string {
 	return e.modelSHA256
 }
 
+// MinConfidence returns the effective confidence threshold applied during span decoding.
+func (e *GLiNEREngine) MinConfidence() float64 {
+	return e.threshold
+}
+
 // Close releases the underlying ONNX Runtime session and environment.
 func (e *GLiNEREngine) Close() {
 	e.mu.Lock()

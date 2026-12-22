@@ -35,11 +35,14 @@ func TestHealthzAndBatchExposeEngineID(t *testing.T) {
 		t.Fatalf("healthz: %v", err)
 	}
 	defer resp.Body.Close()
-	var h map[string]string
+	var h map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&h); err != nil {
 		t.Fatalf("decode healthz: %v", err)
 	}
 	if h["engine"] != "baseline-pure-go-v0.1" || h["status"] != "ok" {
 		t.Fatalf("healthz must expose engine id, got %#v", h)
+	}
+	if mc, ok := h["min_confidence"].(float64); !ok || mc <= 0 || mc > 1.0 {
+		t.Fatalf("healthz must expose valid min_confidence, got %#v", h["min_confidence"])
 	}
 }

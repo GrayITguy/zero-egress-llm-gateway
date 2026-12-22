@@ -36,6 +36,8 @@ var (
 	ErrNEREngineNotVerifiedML     = errors.New("ner sidecar engine is not in exact verified ML engine allowlist (required by policy)")
 	ErrNERInvalidModelSHA256      = errors.New("ner sidecar returned invalid model_sha256 digest")
 	ErrNERModelSHA256Mismatch     = errors.New("ner sidecar model_sha256 does not match pinned expected weights digest")
+	ErrNERInvalidMinConfidence    = errors.New("ner sidecar returned invalid min_confidence")
+	ErrNERMinConfidenceTooHigh    = errors.New("ner sidecar min_confidence is missing or exceeds regulated policy floor")
 )
 
 // reEngineID is the strict bounded ASCII schema for sidecar engine identifiers.
@@ -77,8 +79,10 @@ func VerifyModelSHA256Match(actual, expected string) bool {
 
 // NERMetadata holds the verified sidecar identity reported on each batch response.
 type NERMetadata struct {
-	Engine      string
-	ModelSHA256 string
+	Engine           string
+	ModelSHA256      string
+	MinConfidence    float64
+	HasMinConfidence bool
 }
 
 // EngineReporter is optionally implemented by BatchNERDetector implementations that
@@ -121,9 +125,10 @@ type NERSegmentInput struct {
 
 // NERBatchResponse is the JSON wire payload returned by the NER sidecar.
 type NERBatchResponse struct {
-	Engine      string             `json:"engine"`
-	ModelSHA256 string             `json:"model_sha256,omitempty"`
-	Results     []NERSegmentResult `json:"results"`
+	Engine        string             `json:"engine"`
+	ModelSHA256   string             `json:"model_sha256,omitempty"`
+	MinConfidence *float64           `json:"min_confidence,omitempty"`
+	Results       []NERSegmentResult `json:"results"`
 }
 
 // NERSegmentResult holds the untrusted spans detected for one segment.
@@ -326,6 +331,16 @@ func (c *UDSNERClient) DetectBatchWithMeta(ctx context.Context, texts []string) 
 	if parsed.ModelSHA256 != "" && !reSHA256Hex.MatchString(parsed.ModelSHA256) {
 		return nil, NERMetadata{}, fmt.Errorf("%w: model_sha256 must be 64 lowercase hex chars", ErrNERInvalidModelSHA256)
 	}
+	var sidecarMinConf float64
+	var hasMinConf bool
+	if parsed.MinConfidence != nil {
+		v := *parsed.MinConfidence
+		if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 || v > 1.0 {
+			return nil, NERMetadata{}, fmt.Errorf("%w: must be finite in (0, 1.0]", ErrNERInvalidMinConfidence)
+		}
+		sidecarMinConf = v
+		hasMinConf = true
+	}
 	if len(parsed.Results) != len(texts) {
 		return nil, NERMetadata{}, fmt.Errorf("%w: expected %d results, got %d", ErrNERMalformedResponse, len(texts), len(parsed.Results))
 	}
@@ -354,7 +369,12 @@ func (c *UDSNERClient) DetectBatchWithMeta(ctx context.Context, texts []string) 
 		out[segRes.ID] = validated
 	}
 
-	return out, NERMetadata{Engine: parsed.Engine, ModelSHA256: parsed.ModelSHA256}, nil
+	return out, NERMetadata{
+		Engine:           parsed.Engine,
+		ModelSHA256:      parsed.ModelSHA256,
+		MinConfidence:    sidecarMinConf,
+		HasMinConfidence: hasMinConf,
+	}, nil
 }
 
 // ValidateNERSpans strictly validates untrusted spans returned by the NER sidecar

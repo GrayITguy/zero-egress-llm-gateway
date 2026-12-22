@@ -4,6 +4,7 @@ import (
 	"context"
 	"regexp"
 
+	"compliance-gateway/gateway/internal/config"
 	"compliance-gateway/gateway/internal/redact"
 )
 
@@ -41,6 +42,8 @@ type BaselineEngine struct{}
 func NewBaselineEngine() *BaselineEngine { return &BaselineEngine{} }
 
 func (e *BaselineEngine) Name() string { return "baseline-pure-go-v0.1" }
+
+func (e *BaselineEngine) MinConfidence() float64 { return config.DefaultNERMinConfidence }
 
 func (e *BaselineEngine) Detect(ctx context.Context, text string) ([]redact.NERSpanWire, error) {
 	if err := ctx.Err(); err != nil {

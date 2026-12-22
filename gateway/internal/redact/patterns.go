@@ -1,6 +1,7 @@
 package redact
 
 import (
+	"encoding/base64"
 	"net/netip"
 	"regexp"
 	"strings"
@@ -56,6 +57,8 @@ var (
 	rePEMKey    = regexp.MustCompile("-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
 	reAnthropic = regexp.MustCompile("\\bsk-ant-(?:api\\d{2}-)?[A-Za-z0-9_-]{20,}\\b")
 	reOpenAI    = regexp.MustCompile("\\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}\\b")
+	reStripeKey = regexp.MustCompile("\\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\\b")
+	reB64Blob   = regexp.MustCompile("[A-Za-z0-9+/_-]{16,}={0,2}")
 	reAWSKey    = regexp.MustCompile("\\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\\b")
 	reGoogleKey = regexp.MustCompile("\\bAIza[0-9A-Za-z\\-_]{35}\\b")
 	reGitHubKey = regexp.MustCompile("\\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})\\b")
@@ -80,11 +83,18 @@ var (
 	reNPI = regexp.MustCompile("\\b([12]\\d{9})\\b")
 	reDEA = regexp.MustCompile("\\b([ABCDEFGHJKLMPRSTUX][A-Z9])(\\d{7})\\b")
 	reMBI = regexp.MustCompile("\\b[1-9][AC-HJKMNPQRT-Y][0-9AC-HJKMNPQRT-Y][0-9]-?[AC-HJKMNPQRT-Y][0-9AC-HJKMNPQRT-Y][0-9]-?[AC-HJKMNPQRT-Y][AC-HJKMNPQRT-Y][0-9][0-9]\\b")
-	reMRN = regexp.MustCompile("(?i)\\bMRN[\\s:#-]*[A-Z0-9][A-Z0-9-]{4,14}\\b")
+	reEIN         = regexp.MustCompile("\\b\\d{2}-\\d{7}\\b")
+	reMRN         = regexp.MustCompile("(?i)\\b(?:MRN|medical\\s+record(?:\\s+(?:number|no\\.?|#))?|chart(?:\\s+(?:number|no\\.?|#))?)(?:\\s+is\\b)?[\\s\"':=#-]+([A-Z]{2,4}-\\d{5,10}|\\d{6,10}|[A-Z0-9][A-Z0-9-]{4,14})\\b")
+	reInsuranceID = regexp.MustCompile("(?i)\\b(?:member|subscriber|policy|insurance)\\s*(?:id|number|no\\.?|#)\\s*[:#=-]?\\s*([A-Z0-9][A-Z0-9-]{5,19})\\b")
+	reAgeOver89S  = regexp.MustCompile("(?i)\\b(?:aged?\\s+)?(9\\d|1[0-4]\\d)(?:\\s*-\\s*|\\s+)(?:years?[ -]old|yo\\b|y/o|yrs?\\b)")
+	reAgeOver89P  = regexp.MustCompile("(?i)\\baged?\\s*[:=]?\\s*(9\\d|1[0-4]\\d)\\b")
+	reICD10       = regexp.MustCompile("\\b[A-TV-Z]\\d[0-9A-Z]\\.[0-9A-Z]{1,4}\\b")
+	reCPTCode     = regexp.MustCompile("\\b(\\d{5})\\b")
+	reCPTContext  = regexp.MustCompile("(?i)\\b(?:CPT|HCPCS|procedure\\s+code|proc)\\b")
 
 	// General PII & network/location identifiers
 	reEmail         = regexp.MustCompile("\\b[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,}\\b")
-	rePhoneE164     = regexp.MustCompile("(?:^|[\\s(\\[\\{:,\"'])(\\+[1-9]\\d{7,14})\\b")
+	rePhoneE164     = regexp.MustCompile("(?:^|[\\s(\\[\\{:,\"'=])(\\+[1-9]\\d{7,14})\\b")
 	rePhoneUS       = regexp.MustCompile("(?:^|[\\s:,;\"'\\[]|\\b)((?:\\+?1[-.\\s])?(?:\\(\\d{3}\\)[-.\\s]?\\d{3}[-.\\s]\\d{4}|\\d{3}[-.\\s]\\d{3}[-.\\s]\\d{4}))\\b")
 	reIPv4          = regexp.MustCompile("\\b(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\b")
 	reIPv6Cand      = regexp.MustCompile("(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}(?:\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3})?")
@@ -135,6 +145,8 @@ func extractIrreversible(text string) []Span {
 	addAll(reAWSKey, "AWS_ACCESS_KEY", ModeBlock, PriorityBlock)
 	addAll(reAnthropic, "API_SECRET_TOKEN", ModeBlock, PriorityBlock)
 	addAll(reOpenAI, "API_SECRET_TOKEN", ModeBlock, PriorityBlock)
+	addAll(reStripeKey, "API_SECRET_TOKEN", ModeBlock, PriorityBlock)
+	spans = append(spans, extractBase64Secrets(text)...)
 	addAll(reGoogleKey, "API_SECRET_TOKEN", ModeBlock, PriorityBlock)
 	addAll(reGitHubKey, "API_SECRET_TOKEN", ModeBlock, PriorityBlock)
 	addAll(reSlackKey, "API_SECRET_TOKEN", ModeBlock, PriorityBlock)
@@ -287,11 +299,91 @@ func extractReversible(text string, tenantAC *AhoCorasick) []Span {
 		})
 	}
 
-	for _, loc := range reMRN.FindAllStringIndex(text, -1) {
+	// EIN (9-digit XX-XXXXXXX, guarded against adjacent digits/hyphens)
+	for _, loc := range reEIN.FindAllStringIndex(text, -1) {
+		s, e := loc[0], loc[1]
+		if s > 0 && (text[s-1] == '-' || (text[s-1] >= '0' && text[s-1] <= '9')) {
+			continue
+		}
+		if e < len(text) && (text[e] == '-' || (text[e] >= '0' && text[e] <= '9')) {
+			continue
+		}
 		spans = append(spans, Span{
-			Start: loc[0], End: loc[1], EntityType: "MRN",
+			Start: s, End: e, EntityType: "EIN",
 			Mode: ModeReversible, Priority: PriorityHealthcare, Tier: "deterministic",
 		})
+	}
+
+	// MRN (contextual: MRN, medical record number, chart number, JSON "mrn": "...")
+	// plus same-request exact MRN coreference propagation so later bare references
+	// to an already-identified MRN in the same prompt are also deterministically redacted.
+	var seenMRNs []string
+	seenMRNSet := make(map[string]bool)
+	for _, m := range reMRN.FindAllStringSubmatchIndex(text, -1) {
+		if len(m) < 4 || m[2] < 0 {
+			continue
+		}
+		val := text[m[2]:m[3]]
+		if !strings.ContainsAny(val, "0123456789") {
+			continue
+		}
+		spans = append(spans, Span{
+			Start: m[2], End: m[3], EntityType: "MRN",
+			Mode: ModeReversible, Priority: PriorityHealthcare, Tier: "deterministic",
+		})
+		if len(val) >= 6 && !seenMRNSet[val] {
+			seenMRNSet[val] = true
+			seenMRNs = append(seenMRNs, val)
+		}
+	}
+	for _, val := range seenMRNs {
+		searchFrom := 0
+		for searchFrom < len(text) {
+			idx := strings.Index(text[searchFrom:], val)
+			if idx < 0 {
+				break
+			}
+			s := searchFrom + idx
+			e := s + len(val)
+			searchFrom = e
+			if s > 0 && isASCIILetterOrDigit(text[s-1]) {
+				continue
+			}
+			if e < len(text) && isASCIILetterOrDigit(text[e]) {
+				continue
+			}
+			spans = append(spans, Span{
+				Start: s, End: e, EntityType: "MRN",
+				Mode: ModeReversible, Priority: PriorityHealthcare, Tier: "deterministic",
+			})
+		}
+	}
+
+	// Health-plan / Insurance Member ID (mapped to canonical EXACT_LITERAL per v0.1 policy)
+	for _, m := range reInsuranceID.FindAllStringSubmatchIndex(text, -1) {
+		if len(m) < 4 || m[2] < 0 {
+			continue
+		}
+		val := text[m[2]:m[3]]
+		if !strings.ContainsAny(val, "0123456789") {
+			continue
+		}
+		spans = append(spans, Span{
+			Start: m[2], End: m[3], EntityType: "EXACT_LITERAL",
+			Mode: ModeReversible, Priority: PriorityHealthcare, Tier: "deterministic",
+		})
+	}
+
+	// HIPAA Safe Harbor: ages over 89 (deterministic Tier 1)
+	for _, reAge := range []*regexp.Regexp{reAgeOver89S, reAgeOver89P} {
+		for _, m := range reAge.FindAllStringSubmatchIndex(text, -1) {
+			if len(m) >= 4 && m[2] >= 0 {
+				spans = append(spans, Span{
+					Start: m[2], End: m[3], EntityType: "AGE_OVER_89",
+					Mode: ModeReversible, Priority: PriorityGeneralPII, Tier: "deterministic",
+				})
+			}
+		}
 	}
 
 	addGeneral := func(re *regexp.Regexp, entityType string, group int) {
@@ -362,6 +454,9 @@ func extractReversible(text string, tenantAC *AhoCorasick) []Span {
 		if e < len(text) && isASCIILetterOrDigit(text[e]) {
 			continue
 		}
+		if isNonAddressDurationPhrase(text[s:e]) {
+			continue
+		}
 		sp := Span{
 			Start: s, End: e, EntityType: "STREET_ADDRESS",
 			Mode: ModeReversible, Priority: PriorityAddress, Tier: "deterministic",
@@ -409,5 +504,158 @@ func extractReversible(text string, tenantAC *AhoCorasick) []Span {
 	addGeneral(reAmtSym, "EXACT_LITERAL", 0)
 	addGeneral(reAmtCode, "EXACT_LITERAL", 0)
 
+	return spans
+}
+
+// nonAddressUnitWords are duration, distance, and measurement unit words that commonly
+// appear between a number and an English verb/noun that happens to be a USPS street suffix
+// (e.g. "take 5 min walk", "10 minute run", "2 hr drive", "3 day pass", "5 mile walk").
+var nonAddressUnitWords = map[string]bool{
+	"min": true, "mins": true, "minute": true, "minutes": true,
+	"sec": true, "secs": true, "second": true, "seconds": true,
+	"hr": true, "hrs": true, "hour": true, "hours": true,
+	"day": true, "days": true, "wk": true, "wks": true, "week": true, "weeks": true,
+	"mo": true, "mos": true, "month": true, "months": true,
+	"yr": true, "yrs": true, "year": true, "years": true,
+	"mile": true, "miles": true, "mi": true, "km": true,
+	"ft": true, "foot": true, "feet": true, "yard": true, "yards": true, "yd": true, "yds": true,
+	"meter": true, "meters": true, "step": true, "steps": true,
+	"lap": true, "laps": true, "round": true, "rounds": true,
+	"rep": true, "reps": true, "set": true, "sets": true,
+	"time": true, "times": true, "percent": true, "pct": true,
+	"mg": true, "ml": true, "lb": true, "lbs": true, "oz": true, "kg": true,
+}
+
+var streetUnitDesignators = map[string]bool{
+	"apt": true, "apt.": true, "apartment": true, "ste": true, "ste.": true, "suite": true,
+	"unit": true, "bldg": true, "bldg.": true, "building": true, "fl": true, "fl.": true,
+	"floor": true, "rm": true, "rm.": true, "room": true,
+}
+
+// ambiguousDurationSuffixes are street-suffix tokens (matched by the street regex) that are
+// ALSO common English duration nouns/verbs. CSA PR #7 B2: a duration phrase is skipped ONLY
+// when its trailing suffix is one of these ambiguous words. Unambiguous street suffixes
+// (Way, Rd, Road, Lane, Ln, Ave, Avenue, St, Street, Dr, Drive, Blvd, Ct, Court, Pl, Place,
+// Cir, Circle, Pkwy, Ter, Terrace, ...) are NEVER skipped, so "5 Min Way", "7 Day Rd",
+// "12 Step Lane", "3 Mile Rd" and "4 Second Ave" remain redacted as street addresses.
+var ambiguousDurationSuffixes = map[string]bool{
+	"walk": true, "drive": true, "run": true, "pass": true,
+}
+
+// isNonAddressDurationPhrase returns true when a candidate street-address match has only
+// duration/distance/quantity unit words between the leading number and the street suffix
+// (e.g. "5 min walk", "15 minutes drive"), preventing false positives on everyday prose.
+func isNonAddressDurationPhrase(matched string) bool {
+	fields := strings.Fields(matched)
+	if len(fields) < 3 {
+		return false
+	}
+	// PO Box / P.O. Box is never a duration phrase.
+	firstLower := strings.ToLower(strings.TrimRight(fields[0], "."))
+	if firstLower == "p" || firstLower == "po" || firstLower == "p.o" {
+		return false
+	}
+	// Locate the trailing street-suffix token, skipping an optional trailing unit
+	// designator (e.g. "5 min walk Apt 2").
+	suffixIdx := len(fields) - 1
+	for k := 1; k < len(fields)-1; k++ {
+		w := strings.ToLower(strings.Trim(fields[k], ".,"))
+		if streetUnitDesignators[w] || strings.HasPrefix(fields[k], "#") {
+			suffixIdx = k - 1
+			break
+		}
+	}
+	suffix := strings.ToLower(strings.Trim(fields[suffixIdx], ".,"))
+	if !ambiguousDurationSuffixes[suffix] {
+		return false
+	}
+	// Check words strictly between the leading house number (fields[0]) and the suffix.
+	// If every middle token is a duration/unit word, treat it as a non-address phrase.
+	middle := fields[1:suffixIdx]
+	if len(middle) == 0 {
+		return false
+	}
+	for _, tok := range middle {
+		w := strings.ToLower(strings.Trim(tok, ".,"))
+		if !nonAddressUnitWords[w] {
+			return false
+		}
+	}
+	return true
+}
+
+func isB64Char(c byte) bool {
+	return isASCIILetterOrDigit(c) || c == '+' || c == '/' || c == '_' || c == '-' || c == '='
+}
+
+func decodeBase64Candidate(blob string) (string, bool) {
+	trimmed := strings.TrimRight(blob, "=")
+	if len(trimmed) < 16 {
+		return "", false
+	}
+	for _, enc := range []*base64.Encoding{base64.RawStdEncoding, base64.RawURLEncoding} {
+		raw, err := enc.DecodeString(trimmed)
+		if err == nil && len(raw) > 0 {
+			return string(raw), true
+		}
+	}
+	return "", false
+}
+
+// extractBase64Secrets inspects candidate base64 blobs and flags any whose decoded payload
+// contains a known credential/secret pattern (PEM private keys, AWS/OpenAI/Anthropic/Stripe/GitHub keys, JWTs).
+func extractBase64Secrets(text string) []Span {
+	var spans []Span
+	secretRes := []*regexp.Regexp{
+		rePEMKey, reAWSKey, reAnthropic, reOpenAI, reStripeKey, reGitHubKey, reSlackKey, reJWT,
+	}
+	for _, loc := range reB64Blob.FindAllStringIndex(text, -1) {
+		s, e := loc[0], loc[1]
+		if s > 0 && text[s-1] != '=' && isB64Char(text[s-1]) {
+			continue
+		}
+		if e < len(text) && isB64Char(text[e]) {
+			continue
+		}
+		dec, ok := decodeBase64Candidate(text[s:e])
+		if !ok {
+			continue
+		}
+		for _, re := range secretRes {
+			if re.MatchString(dec) {
+				spans = append(spans, Span{
+					Start: s, End: e, EntityType: "API_SECRET_TOKEN",
+					Mode: ModeBlock, Priority: PriorityBlock, Tier: "deterministic",
+				})
+				break
+			}
+		}
+	}
+	return spans
+}
+
+// extractClinicalAllowSpans detects ICD-10 diagnosis codes and context-guarded CPT procedure
+// codes so they are preserved verbatim under default ALLOW policy and shielded from Tier 2 NER.
+func extractClinicalAllowSpans(text string) []Span {
+	var spans []Span
+	for _, loc := range reICD10.FindAllStringIndex(text, -1) {
+		spans = append(spans, Span{
+			Start: loc[0], End: loc[1], EntityType: "ICD10_CODE",
+			Mode: ModeAllow, Priority: PriorityGeneralPII, Tier: "deterministic",
+		})
+	}
+	for _, m := range reCPTCode.FindAllStringSubmatchIndex(text, -1) {
+		s, e := m[2], m[3]
+		ctxStart := s - 28
+		if ctxStart < 0 {
+			ctxStart = 0
+		}
+		if reCPTContext.MatchString(text[ctxStart:s]) {
+			spans = append(spans, Span{
+				Start: s, End: e, EntityType: "CPT_CODE",
+				Mode: ModeAllow, Priority: PriorityGeneralPII, Tier: "deterministic",
+			})
+		}
+	}
 	return spans
 }

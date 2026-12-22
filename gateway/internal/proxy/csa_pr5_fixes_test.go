@@ -35,7 +35,7 @@ func engineReportingHandler(engineID string) http.HandlerFunc {
 			results[i] = redact.NERSegmentResult{ID: seg.ID, Spans: spans}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(redact.NERBatchResponse{Engine: engineID, ModelSHA256: config.DefaultNERExpectedModelSHA256, Results: results})
+		_ = json.NewEncoder(w).Encode(redact.NERBatchResponse{Engine: engineID, ModelSHA256: config.DefaultNERExpectedModelSHA256, MinConfidence: ptrFloat64(config.DefaultNERMinConfidence), Results: results})
 	}
 }
 
@@ -185,7 +185,7 @@ func TestNestedRoleSystemInUserContentNeverSkipsNER(t *testing.T) {
 			results[i] = redact.NERSegmentResult{ID: seg.ID, Spans: spans}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(redact.NERBatchResponse{Engine: config.DefaultNERAllowedEngine, ModelSHA256: config.DefaultNERExpectedModelSHA256, Results: results})
+		_ = json.NewEncoder(w).Encode(redact.NERBatchResponse{Engine: config.DefaultNERAllowedEngine, ModelSHA256: config.DefaultNERExpectedModelSHA256, MinConfidence: ptrFloat64(config.DefaultNERMinConfidence), Results: results})
 	})
 	var upstreamBody string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -259,3 +259,5 @@ func TestNestedRoleSystemInUserContentNeverSkipsNER(t *testing.T) {
 		}
 	}
 }
+
+func ptrFloat64(v float64) *float64 { return &v }

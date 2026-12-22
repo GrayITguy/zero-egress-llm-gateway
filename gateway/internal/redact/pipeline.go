@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"compliance-gateway/gateway/internal/config"
 	"compliance-gateway/gateway/internal/policy"
@@ -260,6 +262,45 @@ func (p *Pipeline) RedactTier1(ctx context.Context, tenantID, input string, stor
 		tenantID = "default"
 	}
 	candidates = append(candidates, extractReversible(escaped, p.tenantAC[tenantID])...)
+	candidates = append(candidates, extractClinicalAllowSpans(escaped)...)
+	candidates = appendRequestMRNCoreferences(ctx, escaped, candidates)
+
+	// Shadow-unescape pass for JSON \uXXXX and URL %XX obfuscated PII/secrets.
+	// Runs only when '%' or '\\' is present; mapped spans cover exact original bytes.
+	if decoded, starts, ends, changed := unescapeForDetection(escaped); changed {
+		var shadowSpans []Span
+		shadowSpans = append(shadowSpans, extractIrreversible(decoded)...)
+		shadowSpans = append(shadowSpans, extractReversible(decoded, p.tenantAC[tenantID])...)
+		for _, sp := range shadowSpans {
+			if sp.Start < 0 || sp.End <= sp.Start || sp.End > len(starts) {
+				continue
+			}
+			os := starts[sp.Start]
+			oe := ends[sp.End-1]
+			if os < 0 || oe <= os || oe > len(escaped) {
+				continue
+			}
+			if !utf8.ValidString(escaped[os:oe]) {
+				continue
+			}
+			sp.Start = os
+			sp.End = oe
+			candidates = append(candidates, sp)
+		}
+	}
+	if decoded, starts, ends, changed := unescapeForDetection(escaped); changed && len(requestMRNsFromContext(ctx)) > 0 {
+		for _, sp := range appendRequestMRNCoreferences(ctx, decoded, nil) {
+			if sp.Start < 0 || sp.End <= sp.Start || sp.End > len(starts) {
+				continue
+			}
+			os, oe := starts[sp.Start], ends[sp.End-1]
+			if os < 0 || oe <= os || oe > len(escaped) {
+				continue
+			}
+			sp.Start, sp.End = os, oe
+			candidates = append(candidates, sp)
+		}
+	}
 	if err := rctx.Err(); err != nil {
 		return Result{}, fmt.Errorf("%w: %v", ErrFailClosed, err)
 	}
@@ -364,6 +405,10 @@ func (p *Pipeline) ApplyNERBatch(ctx context.Context, segments []NERSegmentTask,
 		if !VerifyModelSHA256Match(meta.ModelSHA256, p.nerExpectedModelSHA256) {
 			return nil, fmt.Errorf("%w: %v", ErrFailClosed, ErrNERModelSHA256Mismatch)
 		}
+		if !meta.HasMinConfidence || math.IsNaN(meta.MinConfidence) || math.IsInf(meta.MinConfidence, 0) ||
+			meta.MinConfidence <= 0 || meta.MinConfidence > config.DefaultNERMinConfidence {
+			return nil, fmt.Errorf("%w: %v (got %.4f, max %.2f)", ErrFailClosed, ErrNERMinConfidenceTooHigh, meta.MinConfidence, config.DefaultNERMinConfidence)
+		}
 	}
 	if len(batchSpans) != len(segments) {
 		if p.nerRequired {
@@ -375,7 +420,7 @@ func (p *Pipeline) ApplyNERBatch(ctx context.Context, segments []NERSegmentTask,
 
 	out := make([]Result, len(segments))
 	for i, seg := range segments {
-		spans := batchSpans[i]
+		spans := p.filterNERClinicalAllow(seg.Text, batchSpans[i])
 		for j := range spans {
 			spans[j].Tier = "ner"
 		}
@@ -594,4 +639,180 @@ func classifyNERDegradedReason(err error) string {
 	default:
 		return "rpc_error"
 	}
+}
+
+// filterNERClinicalAllow protects ICD-10 / CPT codes whose active policy action is ALLOW
+// from being clobbered by Tier 2 NER, WITHOUT leaking PHI that a NER span also covers.
+//
+// CSA PR #7 B1: a NER span that merely PARTIALLY overlaps a clinical ALLOW code (e.g.
+// PERSON "Johnathan E11.9 Mercer") is no longer discarded wholesale. Instead the ALLOW
+// code span(s) are subtracted from the NER span:
+//   - a NER span strictly contained inside an ALLOW span is suppressed;
+//   - otherwise the NER span is split around the ALLOW span(s), each remaining sub-span
+//     is trimmed of leading/trailing whitespace and boundary punctuation, sub-spans of
+//     <= 1 rune are dropped, and the remaining PHI sub-spans are kept.
+func (p *Pipeline) filterNERClinicalAllow(text string, spans []Span) []Span {
+	if len(spans) == 0 || p.policy == nil {
+		return spans
+	}
+	allowICD := false
+	if act, ok := p.policy.ActionFor("ICD10_CODE"); ok && act == policy.ActionAllow {
+		allowICD = true
+	}
+	allowCPT := false
+	if act, ok := p.policy.ActionFor("CPT_CODE"); ok && act == policy.ActionAllow {
+		allowCPT = true
+	}
+	if !allowICD && !allowCPT {
+		return spans
+	}
+	var shields []Span
+	for _, cs := range extractClinicalAllowSpans(text) {
+		if (cs.EntityType == "ICD10_CODE" && allowICD) || (cs.EntityType == "CPT_CODE" && allowCPT) {
+			shields = append(shields, cs)
+		}
+	}
+	if len(shields) == 0 {
+		return spans
+	}
+	sort.Slice(shields, func(i, j int) bool { return shields[i].Start < shields[j].Start })
+
+	type iv struct{ s, e int }
+	out := make([]Span, 0, len(spans))
+	for _, sp := range spans {
+		if sp.Start < 0 || sp.End > len(text) || sp.Start >= sp.End {
+			continue
+		}
+		overlaps := false
+		contained := false
+		for _, sh := range shields {
+			if sp.Start < sh.End && sh.Start < sp.End {
+				overlaps = true
+				if sp.Start >= sh.Start && sp.End <= sh.End {
+					contained = true
+					break
+				}
+			}
+		}
+		if contained {
+			continue
+		}
+		if !overlaps {
+			out = append(out, sp)
+			continue
+		}
+		pieces := []iv{{sp.Start, sp.End}}
+		for _, sh := range shields {
+			var next []iv
+			for _, pc := range pieces {
+				if pc.e <= sh.Start || pc.s >= sh.End {
+					next = append(next, pc)
+					continue
+				}
+				if pc.s < sh.Start {
+					next = append(next, iv{pc.s, sh.Start})
+				}
+				if pc.e > sh.End {
+					next = append(next, iv{sh.End, pc.e})
+				}
+			}
+			pieces = next
+		}
+		keptAny := false
+		for _, pc := range pieces {
+			s, e := trimNERSubSpan(text, pc.s, pc.e)
+			if s >= e || utf8.RuneCountInString(text[s:e]) <= 1 {
+				continue
+			}
+			sub := sp
+			sub.Start, sub.End = s, e
+			out = append(out, sub)
+			keptAny = true
+		}
+		// Live GLiNER frequently ends a PERSON span INSIDE the clinical code that splits a
+		// name ("Johnathan E11.9 Mercer" -> NER span "Johnathan E11"), so the surname after
+		// the code is never proposed by NER. When the NER span ends within an ALLOW code
+		// (or is immediately followed by one) and a PHI sub-span before the code survived,
+		// recover adjacent Capitalized name tokens directly after the code.
+		if keptAny && sp.EntityType == "PERSON" {
+			for _, sh := range shields {
+				endsInside := sp.End > sh.Start && sp.End <= sh.End
+				followedBy := sp.End <= sh.Start && strings.Trim(text[sp.End:sh.Start], " 	") == ""
+				if !endsInside && !followedBy {
+					continue
+				}
+				for _, ns := range trailingNameTokensAfter(text, sh.End) {
+					sub := sp
+					sub.Start, sub.End = ns.s, ns.e
+					out = append(out, sub)
+				}
+				break
+			}
+		}
+	}
+	return out
+}
+
+// nerBoundaryTrimCutset is the set of whitespace and boundary punctuation trimmed from
+// NER sub-spans produced by subtracting clinical ALLOW spans.
+const nerBoundaryTrimCutset = " \t\n\r" + "\"" + "'.,;:()[]"
+
+func trimNERSubSpan(text string, s, e int) (int, int) {
+	for s < e {
+		r, size := utf8.DecodeRuneInString(text[s:e])
+		if !strings.ContainsRune(nerBoundaryTrimCutset, r) {
+			break
+		}
+		s += size
+	}
+	for s < e {
+		r, size := utf8.DecodeLastRuneInString(text[s:e])
+		if !strings.ContainsRune(nerBoundaryTrimCutset, r) {
+			break
+		}
+		e -= size
+	}
+	return s, e
+}
+
+type byteRange struct{ s, e int }
+
+var reNameStopWords = map[string]bool{
+	"The": true, "A": true, "An": true, "And": true, "Or": true, "Patient": true, "Pt": true,
+	"Diagnosis": true, "Dx": true, "Dr": true, "Mr": true, "Mrs": true, "Ms": true, "DOB": true,
+	"MRN": true, "ICD": true, "CPT": true, "SSN": true, "DOA": true,
+}
+
+// trailingNameTokensAfter returns up to two consecutive Capitalized alphabetic tokens
+// (each >= 2 runes, not a common non-name capitalized word) separated by single spaces,
+// starting immediately after optional spaces following pos.
+func trailingNameTokensAfter(text string, pos int) []byteRange {
+	var out []byteRange
+	i := pos
+	for len(out) < 2 {
+		j := i
+		for j < len(text) && text[j] == ' ' {
+			j++
+		}
+		if j == i && len(out) > 0 {
+			break
+		}
+		if j >= len(text) || text[j] < 'A' || text[j] > 'Z' {
+			break
+		}
+		k := j + 1
+		for k < len(text) && ((text[k] >= 'a' && text[k] <= 'z') || text[k] == '\'' || text[k] == '-') {
+			k++
+		}
+		if k < len(text) && isASCIILetterOrDigit(text[k]) {
+			break
+		}
+		tok := strings.Trim(text[j:k], "'-")
+		if utf8.RuneCountInString(tok) < 2 || reNameStopWords[tok] {
+			break
+		}
+		out = append(out, byteRange{j, k})
+		i = k
+	}
+	return out
 }
