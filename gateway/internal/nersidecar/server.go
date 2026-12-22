@@ -33,6 +33,12 @@ type ModelDigestReporter interface {
 	ModelSHA256() string
 }
 
+// MinConfidenceReporter is optionally implemented by Engine implementations that
+// report the effective confidence threshold enforced during span decoding.
+type MinConfidenceReporter interface {
+	MinConfidence() float64
+}
+
 type Server struct {
 	cfg     ServerConfig
 	engine  Engine
@@ -132,9 +138,12 @@ func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	resp := map[string]string{"status": "ok", "engine": s.engine.Name()}
+	resp := map[string]any{"status": "ok", "engine": s.engine.Name()}
 	if rep, ok := s.engine.(ModelDigestReporter); ok && rep.ModelSHA256() != "" {
 		resp["model_sha256"] = rep.ModelSHA256()
+	}
+	if rep, ok := s.engine.(MinConfidenceReporter); ok {
+		resp["min_confidence"] = rep.MinConfidence()
 	}
 	_ = json.NewEncoder(w).Encode(resp)
 }
@@ -197,7 +206,17 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request) {
 	if rep, ok := s.engine.(ModelDigestReporter); ok {
 		modelDigest = rep.ModelSHA256()
 	}
-	respPayload, err := json.Marshal(redact.NERBatchResponse{Engine: s.engine.Name(), ModelSHA256: modelDigest, Results: results})
+	var minConfPtr *float64
+	if rep, ok := s.engine.(MinConfidenceReporter); ok {
+		v := rep.MinConfidence()
+		minConfPtr = &v
+	}
+	respPayload, err := json.Marshal(redact.NERBatchResponse{
+		Engine:        s.engine.Name(),
+		ModelSHA256:   modelDigest,
+		MinConfidence: minConfPtr,
+		Results:       results,
+	})
 	if err != nil {
 		s.writeJSONError(w, http.StatusInternalServerError, "marshal_error", len(req.Segments), totalSpans, start)
 		return

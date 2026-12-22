@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"compliance-gateway/gateway/internal/config"
 	"compliance-gateway/gateway/internal/policy"
@@ -260,6 +262,31 @@ func (p *Pipeline) RedactTier1(ctx context.Context, tenantID, input string, stor
 		tenantID = "default"
 	}
 	candidates = append(candidates, extractReversible(escaped, p.tenantAC[tenantID])...)
+	candidates = append(candidates, extractClinicalAllowSpans(escaped)...)
+
+	// Shadow-unescape pass for JSON \uXXXX and URL %XX obfuscated PII/secrets.
+	// Runs only when '%' or '\\' is present; mapped spans cover exact original bytes.
+	if decoded, starts, ends, changed := unescapeForDetection(escaped); changed {
+		var shadowSpans []Span
+		shadowSpans = append(shadowSpans, extractIrreversible(decoded)...)
+		shadowSpans = append(shadowSpans, extractReversible(decoded, p.tenantAC[tenantID])...)
+		for _, sp := range shadowSpans {
+			if sp.Start < 0 || sp.End <= sp.Start || sp.End > len(starts) {
+				continue
+			}
+			os := starts[sp.Start]
+			oe := ends[sp.End-1]
+			if os < 0 || oe <= os || oe > len(escaped) {
+				continue
+			}
+			if !utf8.ValidString(escaped[os:oe]) {
+				continue
+			}
+			sp.Start = os
+			sp.End = oe
+			candidates = append(candidates, sp)
+		}
+	}
 	if err := rctx.Err(); err != nil {
 		return Result{}, fmt.Errorf("%w: %v", ErrFailClosed, err)
 	}
@@ -364,6 +391,10 @@ func (p *Pipeline) ApplyNERBatch(ctx context.Context, segments []NERSegmentTask,
 		if !VerifyModelSHA256Match(meta.ModelSHA256, p.nerExpectedModelSHA256) {
 			return nil, fmt.Errorf("%w: %v", ErrFailClosed, ErrNERModelSHA256Mismatch)
 		}
+		if !meta.HasMinConfidence || math.IsNaN(meta.MinConfidence) || math.IsInf(meta.MinConfidence, 0) ||
+			meta.MinConfidence <= 0 || meta.MinConfidence > config.DefaultNERMinConfidence {
+			return nil, fmt.Errorf("%w: %v (got %.4f, max %.2f)", ErrFailClosed, ErrNERMinConfidenceTooHigh, meta.MinConfidence, config.DefaultNERMinConfidence)
+		}
 	}
 	if len(batchSpans) != len(segments) {
 		if p.nerRequired {
@@ -375,7 +406,7 @@ func (p *Pipeline) ApplyNERBatch(ctx context.Context, segments []NERSegmentTask,
 
 	out := make([]Result, len(segments))
 	for i, seg := range segments {
-		spans := batchSpans[i]
+		spans := p.filterNERClinicalAllow(seg.Text, batchSpans[i])
 		for j := range spans {
 			spans[j].Tier = "ner"
 		}
@@ -594,4 +625,50 @@ func classifyNERDegradedReason(err error) string {
 	default:
 		return "rpc_error"
 	}
+}
+
+// filterNERClinicalAllow drops any Tier 2 NER span that overlaps an ICD-10 or CPT code
+// whose active policy action is ALLOW, ensuring clinical codes are never clobbered by NER.
+func (p *Pipeline) filterNERClinicalAllow(text string, spans []Span) []Span {
+	if len(spans) == 0 || p.policy == nil {
+		return spans
+	}
+	allowICD := false
+	if act, ok := p.policy.ActionFor("ICD10_CODE"); ok && act == policy.ActionAllow {
+		allowICD = true
+	}
+	allowCPT := false
+	if act, ok := p.policy.ActionFor("CPT_CODE"); ok && act == policy.ActionAllow {
+		allowCPT = true
+	}
+	if !allowICD && !allowCPT {
+		return spans
+	}
+	clinical := extractClinicalAllowSpans(text)
+	if len(clinical) == 0 {
+		return spans
+	}
+	var shields []Span
+	for _, cs := range clinical {
+		if (cs.EntityType == "ICD10_CODE" && allowICD) || (cs.EntityType == "CPT_CODE" && allowCPT) {
+			shields = append(shields, cs)
+		}
+	}
+	if len(shields) == 0 {
+		return spans
+	}
+	out := make([]Span, 0, len(spans))
+	for _, sp := range spans {
+		blocked := false
+		for _, sh := range shields {
+			if sp.Start < sh.End && sh.Start < sp.End {
+				blocked = true
+				break
+			}
+		}
+		if !blocked {
+			out = append(out, sp)
+		}
+	}
+	return out
 }

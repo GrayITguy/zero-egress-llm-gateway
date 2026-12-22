@@ -87,8 +87,9 @@ func TestCarryForward1_ExactEngineAndPinnedModelSHA256(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(redact.NERBatchResponse{
 					Engine:      tc.engine,
-					ModelSHA256: tc.modelSHA,
-					Results:     results,
+					ModelSHA256:   tc.modelSHA,
+					MinConfidence: ptrFloat64(config.DefaultNERMinConfidence),
+					Results:       results,
 				})
 			})
 

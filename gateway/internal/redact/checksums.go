@@ -108,16 +108,11 @@ func ValidABARouting(digits string) bool {
 	if len(digits) != 9 || !isAllDigits(digits) {
 		return false
 	}
-	prefix, err := strconv.Atoi(digits[:2])
-	if err != nil {
-		return false
-	}
-	// Valid ABA prefixes: 00-12, 21-32, 61-72, 80
-	validPrefix := (prefix >= 0 && prefix <= 12) ||
-		(prefix >= 21 && prefix <= 32) ||
-		(prefix >= 61 && prefix <= 72) ||
-		prefix == 80
-	if !validPrefix {
+	// Valid ABA routing numbers begin with Federal Reserve routing symbols 0-3 or 6-8
+	// (excluding 4, 5, 9). Combined with context-gating and the ABA mod-10 checksum below.
+	switch digits[0] {
+	case '0', '1', '2', '3', '6', '7', '8':
+	default:
 		return false
 	}
 	d := make([]int, 9)
