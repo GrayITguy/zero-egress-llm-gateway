@@ -1,0 +1,47 @@
+schema_version: "0.1"
+pack_version: "0.1.0"
+id: "legal-nda"
+name: "Legal / M&A / NDA Confidentiality"
+brand: "Legal NDA"
+description: "Policy pack for legal, M&A, and NDA prose. Protects counterparties, deal codenames (exact literals), contact info, banking/tax identifiers, and blocks credential material."
+regulated: false
+ner_required: false
+audit_required: true
+min_confidence: 0.45
+tier1_deterministic:
+  SSN:              { action: REDACT_IRREVERSIBLE, min_confidence: 0.80, validators: [ssa_format_rules] }
+  EIN:              { action: REDACT_REVERSIBLE,   min_confidence: 0.85, context_required: true }
+  ITIN:             { action: REDACT_IRREVERSIBLE, min_confidence: 0.80 }
+  US_PASSPORT:      { action: REDACT_IRREVERSIBLE, min_confidence: 0.85, context_required: true }
+  DRIVERS_LICENSE:  { action: REDACT_IRREVERSIBLE, min_confidence: 0.85, context_required: true }
+  CREDIT_CARD_PAN:  { action: REDACT_IRREVERSIBLE, min_confidence: 0.80, validators: [luhn] }
+  BANK_ROUTING:     { action: REDACT_IRREVERSIBLE, min_confidence: 0.85, validators: [aba_checksum], context_required: true }
+  BANK_ACCOUNT:     { action: REDACT_IRREVERSIBLE, min_confidence: 0.85, context_required: true }
+  IBAN:             { action: REDACT_IRREVERSIBLE, min_confidence: 0.80, validators: [iban_mod97] }
+  AWS_ACCESS_KEY:   { action: BLOCK, min_confidence: 0.80 }
+  API_SECRET_TOKEN: { action: BLOCK, min_confidence: 0.80 }
+  PEM_PRIVATE_KEY:  { action: BLOCK, min_confidence: 0.99 }
+  JWT_TOKEN:        { action: BLOCK, min_confidence: 0.85 }
+  AUTH_HEADER:      { action: BLOCK, min_confidence: 0.85 }
+  DB_CONN_STRING:   { action: BLOCK, min_confidence: 0.85 }
+  URL_WITH_CREDS:   { action: BLOCK, min_confidence: 0.85 }
+  EMAIL:            { action: REDACT_REVERSIBLE, min_confidence: 0.80 }
+  PHONE:            { action: REDACT_REVERSIBLE, min_confidence: 0.80 }
+  IPV4:             { action: REDACT_REVERSIBLE, min_confidence: 0.85 }
+  IPV6:             { action: REDACT_REVERSIBLE, min_confidence: 0.85 }
+  MAC_ADDRESS:      { action: REDACT_REVERSIBLE, min_confidence: 0.85 }
+  NPI:              { action: AUDIT_ONLY, min_confidence: 0.85, validators: [npi_luhn] }
+  DEA:              { action: AUDIT_ONLY, min_confidence: 0.85, validators: [dea_checksum] }
+  MBI:              { action: AUDIT_ONLY, min_confidence: 0.85 }
+  MRN:              { action: AUDIT_ONLY, min_confidence: 0.85 }
+  ICD10_CODE:       { action: ALLOW, min_confidence: 0.90 }
+  CPT_CODE:         { action: ALLOW, min_confidence: 0.90 }
+  STREET_ADDRESS:   { action: REDACT_REVERSIBLE, min_confidence: 0.85 }
+  ZIP_CODE:         { action: REDACT_REVERSIBLE, min_confidence: 0.85, context_required: true }
+  EXACT_LITERAL:    { action: REDACT_REVERSIBLE, min_confidence: 1.00, source: "customer_dictionary", case_sensitive: false }
+tier2_ner:
+  PERSON:           { action: REDACT_REVERSIBLE, min_confidence: 0.45 }
+  DOB:              { action: REDACT_REVERSIBLE, min_confidence: 0.50 }
+  AGE_OVER_89:      { action: AUDIT_ONLY,        min_confidence: 0.55 }
+  CLINICAL_DATE:    { action: ALLOW,             min_confidence: 0.70 }
+  FACILITY:         { action: REDACT_REVERSIBLE, min_confidence: 0.45 }

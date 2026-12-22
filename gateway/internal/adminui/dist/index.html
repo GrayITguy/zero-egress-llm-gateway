@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Zero-Egress LLM Gateway — Admin Console</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./fixtures.js" defer></script>
+  <script src="./charts.js" defer></script>
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <header class="topbar" role="banner">
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">ZG</span>
+        <div class="brand-text">
+          <span class="brand-title">Zero-Egress LLM Gateway</span>
+          <span class="brand-sub">Self-Hosted Compliance AI Gateway</span>
+        </div>
+      </div>
+      <span id="badge-egress" class="pill pill-neutral">Egress: Unknown</span>
+      <span id="badge-pack" class="pill pill-neutral">Pack: —</span>
+      <span id="badge-mode" class="pill pill-neutral">Connecting…</span>
+    </div>
+    <div class="topbar-right">
+      <button id="btn-retry-live" class="btn btn-ghost btn-sm" type="button">Retry Live</button>
+      <button id="btn-auth" class="btn btn-secondary btn-sm" type="button">Admin Session</button>
+    </div>
+  </header>
+
+  <div id="fixture-banner" class="banner banner-warn" role="status">
+    <div class="banner-body">
+      <strong id="fixture-banner-title">FIXTURE / DEMO DATA — NOT LIVE:</strong>
+      <span id="fixture-banner-msg">Connecting to live /admin/api/v1/* … No live compliance data is displayed until authenticated live data loads.</span>
+    </div>
+    <button id="btn-banner-retry" class="btn btn-sm btn-secondary" type="button">Retry Live API</button>
+  </div>
+
+  <div id="guard-banner" class="banner banner-danger hidden" role="alert">
+    <div class="banner-body">
+      <strong>Compliance Guard Blocked Action:</strong>
+      <span id="guard-banner-msg"></span>
+    </div>
+    <button id="btn-guard-dismiss" class="btn btn-sm btn-ghost" type="button">Dismiss</button>
+  </div>
+
+  <nav class="subnav" aria-label="Console views">
+    <div class="tabs" role="tablist">
+      <button class="tab active" role="tab" aria-selected="true" data-view="dashboard" type="button">Live Operations &amp; ROI</button>
+      <button class="tab" role="tab" aria-selected="false" data-view="policies" type="button">Per-Key Policy Controls</button>
+      <button class="tab" role="tab" aria-selected="false" data-view="shadow" type="button">48h Shadow-Mode ROI</button>
+      <button class="tab" role="tab" aria-selected="false" data-view="evidence" type="button">1-Click Auditor Evidence Pack</button>
+    </div>
+    <div class="window-controls" id="window-controls" aria-label="Time window">
+      <span class="control-label">Window</span>
+      <div class="seg-group" role="group" aria-label="Metrics window">
+        <button class="seg-btn" data-window="1h" type="button">1h</button>
+        <button class="seg-btn active" data-window="24h" type="button">24h</button>
+        <button class="seg-btn" data-window="48h" type="button">48h</button>
+        <button class="seg-btn" data-window="7d" type="button">7d</button>
+      </div>
+    </div>
+  </nav>
+
+  <main class="container" id="main-content">
+    <!-- VIEW 1: LIVE OPERATIONS & ROI DASHBOARD -->
+    <section id="view-dashboard" class="view active" aria-label="Live Operations and ROI Dashboard">
+      <div class="kpi-grid">
+        <article class="card kpi-card">
+          <div class="kpi-label">PHI Entities Caught</div>
+          <div class="kpi-value" id="kpi-phi-total">—</div>
+          <div class="kpi-meta" id="kpi-phi-meta">Tier 1 deterministic &amp; Tier 2 NER</div>
+        </article>
+        <article class="card kpi-card">
+          <div class="kpi-label">Tokens &amp; Spend Saved</div>
+          <div class="kpi-value" id="kpi-usd-saved">—</div>
+          <div class="kpi-meta" id="kpi-tokens-meta">Canonical §P1 / §a7f3c910 compression</div>
+        </article>
+        <article class="card kpi-card">
+          <div class="kpi-label">Gateway Latency (p50 / p95)</div>
+          <div class="kpi-value" id="kpi-latency">—</div>
+          <div class="kpi-meta" id="kpi-latency-meta">In-process Go pipeline</div>
+        </article>
+        <article class="card kpi-card">
+          <div class="kpi-label">Zero-Egress Container Health</div>
+          <div class="kpi-value" id="kpi-health-status">—</div>
+          <div class="kpi-meta" id="kpi-health-meta">RAM-only vault · Fail-closed</div>
+        </article>
+      </div>
+
+      <div class="split-grid">
+        <article class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">PHI Entities Caught by Category</h2>
+              <p class="card-subtitle">Real-time Tier 1 deterministic + Tier 2 NER breakdown (counts only; zero raw PHI)</p>
+            </div>
+            <span class="pill pill-neutral" id="entities-tier-pill">Tier 1 / Tier 2</span>
+          </div>
+          <div id="chart-phi-categories" class="chart-host" aria-label="PHI entities bar chart"></div>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Container, Vault &amp; Audit Chain Health</h2>
+              <p class="card-subtitle">Runtime cryptographic &amp; zero-retention posture</p>
+            </div>
+            <span id="health-audit-pill" class="pill pill-neutral">Audit: —</span>
+          </div>
+          <dl class="spec-list" id="health-spec-list"></dl>
+        </article>
+      </div>
+
+      <div class="split-grid">
+        <article class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Token &amp; Dollar Savings by Upstream Model</h2>
+              <p class="card-subtitle">Net token reduction via canonical placeholders (§P1 per-request, §a7f3c910 session)</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Provider / Model</th>
+                  <th class="num">Requests</th>
+                  <th class="num">Prompt Tokens</th>
+                  <th class="num">Tokens Saved</th>
+                  <th class="num">Est. USD Saved</th>
+                </tr>
+              </thead>
+              <tbody id="tbody-usage-models"></tbody>
+            </table>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Token &amp; Dollar Savings by API Key</h2>
+              <p class="card-subtitle">Key IDs only — raw secrets are never stored or returned</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Key / Tenant</th>
+                  <th>Pack &amp; Mode</th>
+                  <th class="num">PHI Caught</th>
+                  <th class="num">Tokens Saved</th>
+                  <th class="num">Est. USD Saved</th>
+                </tr>
+              </thead>
+              <tbody id="tbody-usage-keys"></tbody>
+            </table>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- VIEW 2: PER-KEY POLICY CONTROLS -->
+    <section id="view-policies" class="view" aria-label="Per-Key Policy Controls">
+      <article class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Active Policy Packs</h2>
+            <p class="card-subtitle">Regulated non-downgrade lock enforced server-side. Precedence: <code id="policy-precedence">BLOCK &gt; REDACT &gt; SHADOW &gt; ALLOW</code></p>
+          </div>
+        </div>
+        <div id="policy-pack-grid" class="pack-grid"></div>
+      </article>
+
+      <article class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Per-API-Key Enforcement Controls</h2>
+            <p class="card-subtitle">Toggle <code>redact</code>, <code>block</code>, or <code>shadow-audit</code> per tenant key. Regulated packs require explicit opt-in before shadow-audit.</p>
+          </div>
+          <div class="search-box">
+            <label for="key-filter" class="sr-only">Filter API keys</label>
+            <input id="key-filter" class="input" type="search" placeholder="Filter by key ID, label, tenant, or pack…" autocomplete="off">
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Key ID &amp; Label</th>
+                <th>Tenant</th>
+                <th>Policy Pack</th>
+                <th>Compliance Lock</th>
+                <th>Enforcement Mode</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-policy-keys"></tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+
+    <!-- VIEW 3: 48-HOUR SHADOW-MODE ROI REPORT -->
+    <section id="view-shadow" class="view" aria-label="48-Hour Shadow-Mode ROI Report">
+      <article class="card report-hero">
+        <div class="report-hero-top">
+          <div>
+            <span class="pill pill-accent">Executive Diagnostic · 48-Hour Window</span>
+            <h1 class="report-title">48-Hour Shadow-Mode PHI &amp; Token ROI Report</h1>
+            <p class="report-subtitle" id="shadow-headline">Loading diagnostic summary…</p>
+          </div>
+          <div class="report-actions no-print">
+            <button id="btn-export-shadow-json" class="btn btn-secondary" type="button">Export JSON</button>
+            <button id="btn-print-report" class="btn btn-primary" type="button">Print / Save PDF</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid kpi-grid-compact">
+          <div class="mini-kpi">
+            <div class="kpi-label">Shadow Requests Analyzed</div>
+            <div class="kpi-value" id="shadow-requests">—</div>
+          </div>
+          <div class="mini-kpi">
+            <div class="kpi-label">PHI Entities Would Leak</div>
+            <div class="kpi-value text-danger" id="shadow-would-redact">—</div>
+          </div>
+          <div class="mini-kpi">
+            <div class="kpi-label">Requests Would Block (Creds/Policy)</div>
+            <div class="kpi-value text-warn" id="shadow-would-block">—</div>
+          </div>
+          <div class="mini-kpi">
+            <div class="kpi-label">Projected 48h / Annual Token Savings</div>
+            <div class="kpi-value text-ok" id="shadow-usd">—</div>
+            <div class="kpi-meta" id="shadow-annual">—</div>
+          </div>
+        </div>
+      </article>
+
+      <div class="split-grid">
+        <article class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Unredacted PHI Exposure by Entity Type</h2>
+              <p class="card-subtitle">Entities detected during 48-hour shadow observation</p>
+            </div>
+          </div>
+          <div id="chart-shadow-entities" class="chart-host" aria-label="Shadow PHI exposure chart"></div>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Executive Findings &amp; Recommended Action</h2>
+              <p class="card-subtitle">Generated from tamper-evident shadow telemetry (zero raw prompts)</p>
+            </div>
+          </div>
+          <ul id="shadow-findings-list" class="findings-list"></ul>
+          <div class="callout-box">
+            <div class="callout-title">Recommended Production Action</div>
+            <p id="shadow-recommendation">Switch production API keys from shadow-audit to redact under hipaa-phi (reversible §P1 placeholders + RAM-only zeroized vault) and archive a signed 1-Click Auditor Evidence Pack.</p>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- VIEW 4: 1-CLICK HIPAA AUDITOR EVIDENCE PACK -->
+    <section id="view-evidence" class="view" aria-label="1-Click HIPAA Auditor Evidence Pack">
+      <div class="split-grid">
+        <article class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">1-Click HIPAA Auditor Evidence Pack</h2>
+              <p class="card-subtitle">Deterministic, signed <code>.zip</code> compliance bundle verified offline by <code>gateway-audit-verify</code></p>
+            </div>
+            <span id="evidence-verify-badge" class="pill pill-neutral">gateway-audit-verify: —</span>
+          </div>
+
+          <div class="checklist" id="evidence-checklist"></div>
+
+          <div class="evidence-actions">
+            <button id="btn-download-evidence" class="btn btn-primary" type="button">Download Signed Evidence Pack (.zip)</button>
+            <span class="evidence-note" id="evidence-download-note">Zero raw prompts, zero raw keys, zero vault contents.</span>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Deterministic Bundle Contents &amp; Manifest Preview</h2>
+              <p class="card-subtitle">Exact 5-file auditor bundle layout</p>
+            </div>
+          </div>
+          <ul class="bundle-files" id="evidence-bundle-files"></ul>
+          <div class="code-panel-label">Manifest &amp; Offline Verification Preview</div>
+          <pre id="evidence-manifest-preview" class="code-panel"></pre>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <!-- LOCAL ADMIN SESSION MODAL (COOKIE AUTH ONLY — NEVER LOCALSTORAGE) -->
+  <div id="auth-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="auth-modal-title" class="card-title">Admin Session Authentication</h2>
+        <button id="btn-auth-close" class="btn btn-ghost btn-sm" type="button" aria-label="Close">Close</button>
+      </div>
+      <p class="modal-desc">
+        Exchanges <code>GATEWAY_ADMIN_TOKEN</code> via <code>POST /admin/api/login</code> for an
+        <code>HttpOnly; SameSite=Strict; Path=/admin</code> session cookie. Tokens are never stored in
+        browser persistent or session web storage, or in browser JS state.
+      </p>
+      <div id="auth-status-box" class="callout-box">
+        <div class="callout-title">Session Status</div>
+        <p id="auth-status-text">Checking session…</p>
+      </div>
+      <form id="auth-form" class="auth-form" autocomplete="off">
+        <label for="admin-token-input" class="input-label">GATEWAY_ADMIN_TOKEN</label>
+        <input id="admin-token-input" class="input" type="password" name="token" placeholder="Paste loopback admin bearer token" required autocomplete="off">
+        <div class="modal-actions">
+          <button id="btn-auth-logout" class="btn btn-secondary" type="button">Sign Out</button>
+          <button id="btn-auth-submit" class="btn btn-primary" type="submit">Establish Cookie Session</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+</body>
+</html>

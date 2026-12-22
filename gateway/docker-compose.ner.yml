@@ -1,0 +1,124 @@
+# Compliance-First AI Gateway + Isolated Tier 2 NER Sidecar (UDS)
+#
+# Runs the real GLiNER Small v2.1 INT8 ONNX runtime (engine: "onnx-gliner-small-v2.1-int8")
+# with pure-Go DeBERTa-v2 SentencePiece tokenization inside a FROM scratch container.
+#
+# Satisfies CSA Security Conditions #1-#7 & Carry-Forward #1-#2:
+# - Shared tmpfs Unix Domain Socket directory (/var/run/cag, mode 0700, uid/gid 65532:65532)
+# - ner-sidecar runs with network_mode: none, read_only: true, cap_drop: [ALL], no-new-privileges, ulimit core=0
+# - Sidecar receives ONLY post-Tier-1 prose (never vault, tenant API keys, or audit HMAC key)
+# - Sidecar verifies BOTH model_int8.onnx AND tokenizer.json SHA-256 at startup before opening UDS
+# - Gateway enforces exact engine allowlist + constant-time pinned model_sha256 under ner_required: true
+#
+# Latency note (CPU, 4 intra-op threads, GLiNER Small v2.1 INT8):
+# - Single-chunk healthcare & fintech prose: ~40ms p50 / ~65-75ms p95 (well under 150ms target)
+# - Multi-chunk agentic prompts (>750 chars, up to 6,000-char cap): ~450-550ms p95 on CPU;
+#   raise GATEWAY_NER_TIMEOUT (up to 2000ms) and cpus ("4.0") for high-throughput agentic workloads.
+
+services:
+  ner-sidecar:
+    build:
+      context: .
+      dockerfile: Dockerfile.ner-sidecar
+    image: compliance-ner-sidecar:v0.1-local
+    restart: unless-stopped
+    network_mode: none
+    read_only: true
+    user: "65532:65532"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    mem_limit: 2g
+    cpus: 2.0 # Increase to 4.0 for high-throughput / multi-chunk agentic production
+    environment:
+      NER_SOCKET_PATH: "/var/run/cag/ner.sock"
+      NER_MODEL_PATH: "/models/model_int8.onnx"
+      NER_MODEL_SHA256: "${NER_MODEL_SHA256:-c76c90920547fd937aaf505e7f2de5ec73168bf1c25abbb55a298104cb061400}"
+      NER_TOKENIZER_PATH: "/models/tokenizer.json"
+      NER_TOKENIZER_SHA256: "${NER_TOKENIZER_SHA256:-677203884d026e721115cf0daccf70ec4239545a13d6619e3e66d7151e0c9ce3}"
+      NER_MIN_CONFIDENCE: "0.40"
+      NER_INTRA_OP_THREADS: "2"
+      NER_MAX_REQUEST_BYTES: "262144"
+      NER_MAX_RESPONSE_BYTES: "262144"
+    volumes:
+      - type: volume
+        source: cag_uds_tmpfs
+        target: /var/run/cag
+      # Mount verified GLiNER Small v2.1 INT8 weights + tokenizer.json read-only:
+      # - ./models/gliner_small-v2.1-onnx:/models:ro
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0" # Increase to "4.0" for high-throughput production
+          memory: 2G
+        reservations:
+          cpus: "0.5"
+          memory: 512M
+
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: compliance-gateway:v0.1-local
+    restart: unless-stopped
+    read_only: true
+    user: "65532:65532"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    ports:
+      - "8080:8080"
+    depends_on:
+      - ner-sidecar
+    environment:
+      GATEWAY_LISTEN_ADDR: ":8080"
+      GATEWAY_ADMIN_LISTEN_ADDR: "127.0.0.1:9090"
+      GATEWAY_VAULT_LIFECYCLE: "per_request"
+      GATEWAY_SESSION_MODE_ENABLED: "false"
+      GATEWAY_PLACEHOLDER_FORMAT: "section_seq"
+      GATEWAY_PER_REQUEST_VAULT_TTL: "60s"
+      GATEWAY_POLICY_PROFILE: "hipaa-strict"
+      GATEWAY_REDACTION_TIMEOUT: "350ms"
+      GATEWAY_NER_ENABLED: "true"
+      GATEWAY_NER_SOCKET_PATH: "/var/run/cag/ner.sock"
+      # 250ms covers single-chunk prose (~65ms p95) with headroom; raise to 750ms-2000ms for multi-chunk agentic prompts.
+      GATEWAY_NER_TIMEOUT: "250ms"
+      GATEWAY_NER_MAX_REQUEST_BYTES: "262144"
+      GATEWAY_NER_MAX_RESPONSE_BYTES: "262144"
+      GATEWAY_NER_MAX_SPANS_PER_SEGMENT: "512"
+      GATEWAY_NER_MIN_CONFIDENCE: "0.40"
+      GATEWAY_NER_ALLOWED_ENGINES: "onnx-gliner-small-v2.1-int8"
+      GATEWAY_NER_EXPECTED_MODEL_SHA256: "${NER_MODEL_SHA256:-c76c90920547fd937aaf505e7f2de5ec73168bf1c25abbb55a298104cb061400}"
+      GATEWAY_LOG_LEVEL: "info"
+      OPENAI_UPSTREAM_URL: "https://api.openai.com"
+      ANTHROPIC_UPSTREAM_URL: "https://api.anthropic.com"
+    volumes:
+      - type: volume
+        source: cag_uds_tmpfs
+        target: /var/run/cag
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 256M
+        reservations:
+          cpus: "0.25"
+          memory: 64M
+
+volumes:
+  cag_uds_tmpfs:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=4m,mode=0700,uid=65532,gid=65532"

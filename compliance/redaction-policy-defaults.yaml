@@ -1,0 +1,408 @@
+schema_version: "0.1"
+policy_file_version: "0.1.0"
+owner: "Compliance & Security (shared source of truth for Engineering / Go gateway and ML Compression & Eval)"
+description: >
+  Default redaction policy profiles for zero-egress-llm-gateway.
+  Every profile maps each entity type to exactly one action. Unknown entity types,
+  unknown actions, or a missing default_profile MUST cause the gateway to fail closed
+  (HTTP 503) rather than forward.
+
+# ---------------------------------------------------------------------------
+# Global pipeline invariants. These apply to every profile and cannot be
+# overridden per profile (a profile that tries is rejected at load time).
+# ---------------------------------------------------------------------------
+invariants:
+  pipeline_order: ["pre_scan_escape", "normalize", "tier1_deterministic", "tier2_ner", "compress", "upstream", "stream_rehydrate", "zeroize"]
+  pipeline_order_notes:
+    pre_scan_escape: "Mandatory all-syntax inbound anti-spoofing (gateway/internal/redact/spoof.go), applied to every inbound string field before detection: escape caller-supplied text matching any placeholder syntax so a prompt injection cannot forge a placeholder. See placeholder_policy.per_request.conditions.all_syntax_anti_spoofing."
+    normalize: "Unicode NFKC, strip zero-width and bidi control chars, fold full-width digits, and de-obfuscate common separators (e.g. SSN written with spaces or dots) on a shadow copy used for detection; offsets map back to the original."
+    tier1_deterministic: "Regex + checksum validators (Luhn, ABA routing, NPI, DEA, IBAN mod-97) + customer exact-literal dictionary (Aho-Corasick)."
+    tier2_ner: "Local in-process NER model for names, dates, addresses, facilities. Runs only on text not already covered by a Tier 1 span; overlapping spans merge with the stricter action winning."
+    compress: "Deterministic compression applied only AFTER redaction and only outside the cache-stable prefix. Placeholders are immutable tokens."
+    upstream: "Forward sanitized prompt to the customer-configured LLM endpoint over TLS."
+    stream_rehydrate: "Restore reversible placeholders in the response, including placeholders split across streaming chunks (hold back a bounded tail up to max_placeholder_bytes)."
+    zeroize: "Overwrite and release the per-request RAM vault mapping; also runs on error, timeout, client disconnect and panic recovery."
+
+  # -------------------------------------------------------------------------
+  # LOCKED canonical placeholder & vault policy (CTO decision, branch feat/placeholder-p1-lock).
+  # Default per_request mode uses sequential section placeholders; opt-in session
+  # (multi-turn) mode MUST use random 8-hex section placeholders. Details and the
+  # hard security conditions are in placeholder_policy below.
+  # -------------------------------------------------------------------------
+  placeholder_format: "§P<seq>"          # default, vault_lifecycle: per_request (e.g. §P1, §P2, ...)
+  placeholder_regex: '§P([0-9]+)'
+  placeholder_format_session: "§<8hex>"  # opt-in, vault_lifecycle: session (e.g. §a7f3c910)
+  placeholder_regex_session: '§([0-9a-f]{8})'
+  placeholder_notes: >
+    per_request (default): §P<seq> is a per-request sequential counter starting at §P1. The same
+    normalized value gets the same placeholder WITHIN one request (relationships preserved). The
+    sequence carries no information about the value, and the mapping exists only in the single-request
+    RAM vault, so sequential numbering is safe only under the four hard conditions in
+    placeholder_policy.per_request.conditions.
+    session (opt-in multi-turn): §<8hex> is a 32-bit random HMAC-SHA256 tag (first 8 lowercase hex of
+    HMAC-SHA256(per_session_key, tenant_id || session_id || ENTITY || normalized_value)). The per-session
+    key is random, held only in RAM, and destroyed when the session is evicted, so the same value maps
+    to the same placeholder within a session but cannot be enumerated or correlated across sessions.
+  irreversible_marker_format: "[[PII:<ENTITY>_REDACTED]]"
+  irreversible_marker_regex: '\[\[PII:([A-Z][A-Z0-9_]*?)_REDACTED\]\]'
+  irreversible_marker_notes: "Used by REDACT_IRREVERSIBLE. No mapping is stored in any vault, so it can never be rehydrated."
+  max_placeholder_bytes: 64
+
+
+  compressor_immutable_token_regex: '(?:§P[0-9]+|§[0-9a-fA-F]{8}|\[\[PII:[A-Z0-9_]+_REDACTED\]\])'
+  compressor_rule: "The compressor MUST treat every match of compressor_immutable_token_regex as an atomic token: never split, shorten, reorder, case-fold or drop it. Post-compression check: the multiset of placeholders after compression must equal the multiset before; mismatch => fail closed."
+
+  fail_closed: true
+  fail_closed_http_status: 503
+  fail_closed_triggers: ["detector_error", "ner_model_unavailable", "engine_timeout", "oom_or_memory_limit", "vault_error", "policy_load_error", "placeholder_integrity_mismatch", "audit_write_failure_when_required"]
+  fail_closed_rule: "On any trigger, never forward the original or partially processed prompt upstream. Return HTTP 503 with a generic error body and write a FAILED_CLOSED audit entry."
+  engine_timeout_ms: 2000
+
+  vault_mode: "ephemeral_ram"
+  vault_lifecycle_default: "per_request"
+  vault_scope: "per_request_per_tenant"
+  vault_max_ttl_seconds: 120
+  vault_persist_to_disk: false
+  vault_swap_allowed: false
+  vault_notes: "Mappings live only in process memory (mlock where the runtime permits), are keyed by (tenant_id, request_id), are never shared across requests or tenants, never written to logs, audit records, crash dumps or disk, and are zeroized at stream end or after vault_max_ttl_seconds, whichever comes first."
+
+  audit:
+    schema: "audit-log-schema.json"
+    schema_version: "0.1"
+    format: "ndjson_hash_chain"
+    raw_prompt_digest: false
+    log_detected_values: false
+    log_placeholder_map: false
+    required_for_forwarding: true
+    audit_notes: "If the audit sink cannot accept the entry and required_for_forwarding is true, the request fails closed. raw_prompt_digest stays false in regulated profiles because unsalted digests of low-entropy PHI are brute-forceable."
+
+
+# ---------------------------------------------------------------------------
+# LOCKED placeholder & vault policy. Structured form of the decision above.
+# Engineering config validation and ML Eval MUST enforce every field here.
+# ---------------------------------------------------------------------------
+placeholder_policy:
+  decision_status: "locked"
+  decision_ref: "CTO decision, branch feat/placeholder-p1-lock"
+  default_mode: "per_request"
+
+  per_request:
+    vault_lifecycle: "per_request"
+    placeholder_format: "§P<seq>"
+    placeholder_regex: '§P([0-9]+)'
+    examples: ["§P1", "§P2", "§P3"]
+    rationale: "Locked for token economics: a short, fixed-width placeholder (about 3 tokens) replaces longer identifier strings, and its stable prefix keeps provider KV-cache prefixes intact. Measure actual token deltas on your own traffic; no savings figure is claimed here."
+    conditions:
+      ephemeral_ram_vault:
+        required: true
+        lifecycle: "single_request"
+        persist_to_disk: false
+        persist_external: false
+        zeroize_on: ["close", "panic", "client_disconnect", "error", "timeout", "ttl_expiry"]
+        max_ttl_seconds: 120
+        ttl_mode: "absolute"
+      all_syntax_anti_spoofing:
+        required: true
+        implementation: "gateway/internal/redact/spoof.go"
+        applies_to: "all inbound string fields, including messages and non-message fields"
+        timing: "before redaction runs (pipeline stage pre_scan_escape)"
+        escape_patterns:
+          - '§P\d+'
+          - '§[0-9a-fA-F]{4,}'
+          - '<P:'
+          - '\[\[PII:'
+          - '\[\[PII_'
+        escape_marker: "~"
+        example: 'untrusted RAG/user input "§P1" is forwarded upstream as "§~P1" and never triggers rehydration on egress'
+        egress_rule: "Escaped caller text is unescaped back to the caller's original text on egress; it is never looked up in the vault."
+      irreversible_never_in_vault:
+        required: true
+        applies_to_actions: ["REDACT_IRREVERSIBLE", "BLOCK"]
+        irreversible_output: "[[PII:<ENTITY>_REDACTED]]"
+        block_output: "request rejected (HTTP 422), nothing forwarded upstream"
+        rule: "REDACT_IRREVERSIBLE and BLOCK entities NEVER enter the reversible vault."
+      cross_field_blind_synthesis_isolation:
+        required: true
+        non_message_fields: ["metadata", "user", "id", "tool_call_id"]
+        non_message_field_rule: "Fields the LLM does not read as message content."
+        allowed_strategies:
+          - "redact_non_message_fields_irreversibly"
+          - "store_in_non_completion_rehydration_scope"
+        default_strategy: "redact_non_message_fields_irreversibly"
+        rule: "Entities extracted from non-message request fields MUST NOT be rehydratable into model completion text, even if the model synthesizes a placeholder (e.g. messages ask the LLM to output '§' + 'P' + '1')."
+        threat_closed: "Prompt injection that makes the LLM synthesize a placeholder to exfiltrate a value from metadata (e.g. an email) into the completion."
+
+  session:
+    vault_lifecycle: "session"
+    opt_in: true
+    placeholder_format: "§<8hex>"
+    placeholder_regex: '§([0-9a-f]{8})'
+    examples: ["§a7f3c910"]
+    tag_source: "32-bit random HMAC-SHA256 tag: first 8 lowercase hex of HMAC-SHA256(per_session_random_key, tenant_id || session_id || ENTITY || normalized_value)"
+    reject_sequential_in_session: true
+    rejected_formats_in_session: ["§P<seq>"]
+    require_tenant_api_keys_in_session: true
+    tenant_binding_rule: "Authenticated tenant API key binding is mandatory. If session mode is enabled and no tenant API keys are configured, refuse startup (or reject session-mode requests). No fallback to a shared 'default' tenant."
+    session_ttl_mode: "absolute"
+    session_ttl_sliding: false
+    session_ttl_min_minutes: 15
+    session_ttl_max_minutes: 60
+    zeroize_on: ["eviction", "expiry", "shutdown"]
+    conditions_inherited_from_per_request: ["all_syntax_anti_spoofing", "irreversible_never_in_vault", "cross_field_blind_synthesis_isolation"]
+    validation_rule: "Config validation MUST reject §P<seq> (e.g. §P1) whenever session mode is enabled, to prevent cross-turn sequential enumeration (§P1..§P20)."
+
+  irreversible_marker_format: "[[PII:<ENTITY>_REDACTED]]"
+
+  retired_reversible_formats:
+    - format: "[[PII_TYPE_4HEX]]"
+      config_name: "bracket"
+      status: "retired"
+    - format: "[[PII:<ENTITY>_<HMAC8>]]"
+      status: "retired"
+    - format: "<P:8hex>"
+      config_name: "angle"
+      status: "retired"
+  retired_rule: "Retired formats MUST NOT be selectable as canonical reversible defaults. Config validation rejects them for new deployments."
+
+default_profile: "hipaa-strict"
+
+actions:
+  REDACT_IRREVERSIBLE: "Replace span with irreversible_marker_format. Nothing stored in the vault; cannot be restored."
+  REDACT_REVERSIBLE: "Replace span with placeholder_format; mapping kept in the per-request RAM vault and restored on the response path."
+  ALLOW: "Leave span unchanged. Use only for entity types that carry no identifying value on their own."
+  BLOCK: "Reject the whole request (HTTP 422) and do not forward anything upstream. Audit entry action_taken=BLOCKED."
+  AUDIT_ONLY: "Leave span unchanged but count it in the audit redaction_summary. Audit entry action_taken=SHADOW_LOGGED if nothing else was redacted or blocked. Data IS forwarded upstream."
+
+entity_tiers:
+  tier1_deterministic:
+    - SSN
+    - EIN
+    - ITIN
+    - US_PASSPORT
+    - DRIVERS_LICENSE
+    - CREDIT_CARD_PAN
+    - BANK_ROUTING
+    - BANK_ACCOUNT
+    - IBAN
+    - AWS_ACCESS_KEY
+    - API_SECRET_TOKEN
+    - PEM_PRIVATE_KEY
+    - JWT_TOKEN
+    - AUTH_HEADER
+    - DB_CONN_STRING
+    - URL_WITH_CREDS
+    - EMAIL
+    - PHONE
+    - IPV4
+    - IPV6
+    - MAC_ADDRESS
+    - NPI
+    - DEA
+    - MBI
+    - MRN
+    - ICD10_CODE
+    - CPT_CODE
+    - STREET_ADDRESS
+    - ZIP_CODE
+    - EXACT_LITERAL
+  tier2_ner:
+    - PERSON
+    - DOB
+    - AGE_OVER_89
+    - CLINICAL_DATE
+    - FACILITY
+
+profiles:
+  # -------------------------------------------------------------------------
+  hipaa-strict:
+    description: "Default regulated profile (PHI). High-recall thresholds, reversible placeholders for identifiers the model output may need to reference, irreversible removal of government/financial identifiers, hard block on credential material."
+    regulated: true
+    ner_required: true
+    recall_targets:
+      tier1: ">= 0.995"
+      tier2: ">= 0.970"
+    audit:
+      raw_prompt_digest: false
+    tier1_deterministic:
+      SSN:              { action: REDACT_IRREVERSIBLE, min_confidence: 0.80, validators: [ssa_format_rules] }
+      EIN:              { action: REDACT_REVERSIBLE,   min_confidence: 0.85, context_required: true }
+      ITIN:             { action: REDACT_IRREVERSIBLE, min_confidence: 0.80 }
+      US_PASSPORT:      { action: REDACT_IRREVERSIBLE, min_confidence: 0.85, context_required: true }
+      DRIVERS_LICENSE:  { action: REDACT_IRREVERSIBLE, min_confidence: 0.85, context_required: true }
+      CREDIT_CARD_PAN:  { action: REDACT_IRREVERSIBLE, min_confidence: 0.80, validators: [luhn] }
+      BANK_ROUTING:     { action: REDACT_IRREVERSIBLE, min_confidence: 0.85, validators: [aba_checksum], context_required: true }
+      BANK_ACCOUNT:     { action: REDACT_IRREVERSIBLE, min_confidence: 0.85, context_required: true }
+      IBAN:             { action: REDACT_IRREVERSIBLE, min_confidence: 0.80, validators: [iban_mod97] }
+      AWS_ACCESS_KEY:   { action: BLOCK, min_confidence: 0.80 }
+      API_SECRET_TOKEN: { action: BLOCK, min_confidence: 0.80 }
+      PEM_PRIVATE_KEY:  { action: BLOCK, min_confidence: 0.99 }
+      JWT_TOKEN:        { action: BLOCK, min_confidence: 0.85 }
+      AUTH_HEADER:      { action: BLOCK, min_confidence: 0.85 }
+      DB_CONN_STRING:   { action: BLOCK, min_confidence: 0.85 }
+      URL_WITH_CREDS:   { action: BLOCK, min_confidence: 0.85 }
+      EMAIL:            { action: REDACT_REVERSIBLE, min_confidence: 0.80 }
+      PHONE:            { action: REDACT_REVERSIBLE, min_confidence: 0.80 }
+      IPV4:             { action: REDACT_REVERSIBLE, min_confidence: 0.85 }
+      IPV6:             { action: REDACT_REVERSIBLE, min_confidence: 0.85 }
+      MAC_ADDRESS:      { action: REDACT_REVERSIBLE, min_confidence: 0.85 }
+      NPI:              { action: REDACT_REVERSIBLE, min_confidence: 0.85, validators: [npi_luhn] }
+      DEA:              { action: REDACT_REVERSIBLE, min_confidence: 0.85, validators: [dea_checksum] }
+      MBI:              { action: REDACT_REVERSIBLE, min_confidence: 0.80 }
+      MRN:              { action: REDACT_REVERSIBLE, min_confidence: 0.80, customer_pattern_recommended: true }
+      ICD10_CODE:       { action: ALLOW, min_confidence: 0.90, rationale: "Diagnosis codes are clinical content, not a Safe Harbor identifier by themselves; kept so the model can reason. Switch to REDACT_REVERSIBLE if customer policy requires." }
+      CPT_CODE:         { action: ALLOW, min_confidence: 0.90, rationale: "Procedure codes are clinical/billing content, not identifiers by themselves." }
+      STREET_ADDRESS:   { action: REDACT_REVERSIBLE, min_confidence: 0.85 }
+      ZIP_CODE:         { action: REDACT_REVERSIBLE, min_confidence: 0.85, context_required: true }
+      EXACT_LITERAL:    { action: REDACT_REVERSIBLE, min_confidence: 1.00, source: "customer_dictionary", case_sensitive: false }
+    tier2_ner:
+      PERSON:         { action: REDACT_REVERSIBLE, min_confidence: 0.40 }
+      DOB:            { action: REDACT_REVERSIBLE, min_confidence: 0.40 }
+      AGE_OVER_89:    { action: REDACT_REVERSIBLE, min_confidence: 0.45 }
+      CLINICAL_DATE:  { action: REDACT_REVERSIBLE, min_confidence: 0.45 }
+      FACILITY:       { action: REDACT_REVERSIBLE, min_confidence: 0.50 }
+    ner_notes: "Low min_confidence values intentionally bias toward recall (over-redaction is preferred to leakage). Thresholds are starting values to be tuned by ML Eval on synthetic PHI; recall targets are acceptance gates, not measured claims."
+
+  # -------------------------------------------------------------------------
+  enterprise-general:
+    description: "General enterprise profile: PII and secrets focus, no PHI assumption. Slightly less aggressive NER on clinical dates and facilities (audit only) and permits ICD-10/CPT. Secrets still blocked."
+    regulated: false
+    ner_required: false
+    recall_targets:
+      tier1: ">= 0.995"
+      tier2: ">= 0.950"
+    audit:
+      raw_prompt_digest: false
+    tier1_deterministic:
+      SSN:              { action: REDACT_IRREVERSIBLE, min_confidence: 0.80, validators: [ssa_format_rules] }
+      EIN:              { action: REDACT_REVERSIBLE,   min_confidence: 0.85, context_required: true }
+      ITIN:             { action: REDACT_IRREVERSIBLE, min_confidence: 0.80 }
+      US_PASSPORT:      { action: REDACT_IRREVERSIBLE, min_confidence: 0.85, context_required: true }
+      DRIVERS_LICENSE:  { action: REDACT_IRREVERSIBLE, min_confidence: 0.85, context_required: true }
+      CREDIT_CARD_PAN:  { action: REDACT_IRREVERSIBLE, min_confidence: 0.80, validators: [luhn] }
+      BANK_ROUTING:     { action: REDACT_IRREVERSIBLE, min_confidence: 0.85, validators: [aba_checksum], context_required: true }
+      BANK_ACCOUNT:     { action: REDACT_IRREVERSIBLE, min_confidence: 0.85, context_required: true }
+      IBAN:             { action: REDACT_IRREVERSIBLE, min_confidence: 0.80, validators: [iban_mod97] }
+      AWS_ACCESS_KEY:   { action: BLOCK, min_confidence: 0.80 }
+      API_SECRET_TOKEN: { action: BLOCK, min_confidence: 0.80 }
+      PEM_PRIVATE_KEY:  { action: BLOCK, min_confidence: 0.99 }
+      JWT_TOKEN:        { action: BLOCK, min_confidence: 0.85 }
+      AUTH_HEADER:      { action: BLOCK, min_confidence: 0.85 }
+      DB_CONN_STRING:   { action: BLOCK, min_confidence: 0.85 }
+      URL_WITH_CREDS:   { action: BLOCK, min_confidence: 0.85 }
+      EMAIL:            { action: REDACT_REVERSIBLE, min_confidence: 0.80 }
+      PHONE:            { action: REDACT_REVERSIBLE, min_confidence: 0.80 }
+      IPV4:             { action: REDACT_REVERSIBLE, min_confidence: 0.85 }
+      IPV6:             { action: REDACT_REVERSIBLE, min_confidence: 0.85 }
+      MAC_ADDRESS:      { action: REDACT_REVERSIBLE, min_confidence: 0.85 }
+      NPI:              { action: REDACT_REVERSIBLE, min_confidence: 0.85, validators: [npi_luhn] }
+      DEA:              { action: REDACT_REVERSIBLE, min_confidence: 0.85, validators: [dea_checksum] }
+      MBI:              { action: REDACT_REVERSIBLE, min_confidence: 0.85 }
+      MRN:              { action: REDACT_REVERSIBLE, min_confidence: 0.85, customer_pattern_recommended: true }
+      ICD10_CODE:       { action: ALLOW, min_confidence: 0.90 }
+      CPT_CODE:         { action: ALLOW, min_confidence: 0.90 }
+      STREET_ADDRESS:   { action: REDACT_REVERSIBLE, min_confidence: 0.85 }
+      ZIP_CODE:         { action: REDACT_REVERSIBLE, min_confidence: 0.85, context_required: true }
+      EXACT_LITERAL:    { action: REDACT_REVERSIBLE, min_confidence: 1.00, source: "customer_dictionary", case_sensitive: false }
+    tier2_ner:
+      PERSON:         { action: REDACT_REVERSIBLE, min_confidence: 0.50 }
+      DOB:            { action: REDACT_REVERSIBLE, min_confidence: 0.50 }
+      AGE_OVER_89:    { action: REDACT_REVERSIBLE, min_confidence: 0.55 }
+      CLINICAL_DATE:  { action: AUDIT_ONLY,        min_confidence: 0.70 }
+      FACILITY:       { action: AUDIT_ONLY,        min_confidence: 0.70 }
+
+  # -------------------------------------------------------------------------
+  shadow-onboarding:
+    description: >
+      Day-1 tuning profile. NOT A PROTECTION MODE. Detected PII/PHI is counted and written to the
+      audit log as AUDIT_ONLY (action_taken=SHADOW_LOGGED) but is FORWARDED UPSTREAM UNCHANGED, so the
+      customer can measure detection coverage and tune thresholds/dictionaries before enforcing.
+      Use only with synthetic or non-sensitive traffic, or where the upstream provider is already
+      covered by the customer's own agreements for that data. Credential material is still BLOCKED
+      (private keys, cloud keys, API secrets, JWTs, auth headers, connection strings, URLs with creds).
+      The gateway refuses to start this profile unless SHADOW_ACK_UNPROTECTED=true is set, and emits
+      a startup warning. Switch to hipaa-strict before sending real PHI.
+    regulated: false
+    ner_required: false
+    shadow_mode: true
+    require_explicit_ack_env: "SHADOW_ACK_UNPROTECTED"
+    startup_warning: "shadow-onboarding forwards detected PII/PHI upstream unchanged; tuning only."
+    recall_targets:
+      tier1: ">= 0.995"
+      tier2: ">= 0.970"
+    audit:
+      raw_prompt_digest: false
+    tier1_deterministic:
+      SSN:              { action: AUDIT_ONLY, min_confidence: 0.80 }
+      EIN:              { action: AUDIT_ONLY, min_confidence: 0.85 }
+      ITIN:             { action: AUDIT_ONLY, min_confidence: 0.80 }
+      US_PASSPORT:      { action: AUDIT_ONLY, min_confidence: 0.85 }
+      DRIVERS_LICENSE:  { action: AUDIT_ONLY, min_confidence: 0.85 }
+      CREDIT_CARD_PAN:  { action: AUDIT_ONLY, min_confidence: 0.80, validators: [luhn] }
+      BANK_ROUTING:     { action: AUDIT_ONLY, min_confidence: 0.85 }
+      BANK_ACCOUNT:     { action: AUDIT_ONLY, min_confidence: 0.85 }
+      IBAN:             { action: AUDIT_ONLY, min_confidence: 0.80 }
+      AWS_ACCESS_KEY:   { action: BLOCK, min_confidence: 0.80 }
+      API_SECRET_TOKEN: { action: BLOCK, min_confidence: 0.80 }
+      PEM_PRIVATE_KEY:  { action: BLOCK, min_confidence: 0.99 }
+      JWT_TOKEN:        { action: BLOCK, min_confidence: 0.85 }
+      AUTH_HEADER:      { action: BLOCK, min_confidence: 0.85 }
+      DB_CONN_STRING:   { action: BLOCK, min_confidence: 0.85 }
+      URL_WITH_CREDS:   { action: BLOCK, min_confidence: 0.85 }
+      EMAIL:            { action: AUDIT_ONLY, min_confidence: 0.80 }
+      PHONE:            { action: AUDIT_ONLY, min_confidence: 0.80 }
+      IPV4:             { action: AUDIT_ONLY, min_confidence: 0.85 }
+      IPV6:             { action: AUDIT_ONLY, min_confidence: 0.85 }
+      MAC_ADDRESS:      { action: AUDIT_ONLY, min_confidence: 0.85 }
+      NPI:              { action: AUDIT_ONLY, min_confidence: 0.85 }
+      DEA:              { action: AUDIT_ONLY, min_confidence: 0.85 }
+      MBI:              { action: AUDIT_ONLY, min_confidence: 0.80 }
+      MRN:              { action: AUDIT_ONLY, min_confidence: 0.80 }
+      ICD10_CODE:       { action: AUDIT_ONLY, min_confidence: 0.90 }
+      CPT_CODE:         { action: AUDIT_ONLY, min_confidence: 0.90 }
+      STREET_ADDRESS:   { action: AUDIT_ONLY, min_confidence: 0.85 }
+      ZIP_CODE:         { action: AUDIT_ONLY, min_confidence: 0.85, context_required: true }
+      EXACT_LITERAL:    { action: AUDIT_ONLY, min_confidence: 1.00, source: "customer_dictionary", case_sensitive: false }
+    tier2_ner:
+      PERSON:         { action: AUDIT_ONLY, min_confidence: 0.40 }
+      DOB:            { action: AUDIT_ONLY, min_confidence: 0.40 }
+      AGE_OVER_89:    { action: AUDIT_ONLY, min_confidence: 0.45 }
+      CLINICAL_DATE:  { action: AUDIT_ONLY, min_confidence: 0.45 }
+      FACILITY:       { action: AUDIT_ONLY, min_confidence: 0.50 }
+
+# ---------------------------------------------------------------------------
+# Alignment with ML Eval corpus (eval/corpus/dataset_v01.jsonl) as found in Week 1.
+# The corpus uses some shorter labels and action names. Eval scoring MUST map
+# corpus labels through this table before comparing against profile actions.
+# Canonical names for code, audit by_type keys and this policy are the ones in
+# entity_tiers above (audit-log-schema.json rejects non-canonical by_type keys).
+# ---------------------------------------------------------------------------
+eval_corpus_alignment:
+  corpus: "eval/corpus/dataset_v01.jsonl"
+  entity_label_aliases:
+    ACCOUNT: BANK_ACCOUNT
+    PAN: CREDIT_CARD_PAN
+    ROUTING: BANK_ROUTING
+    ICD10: ICD10_CODE
+    CPT: CPT_CODE
+    TENANT_LITERAL: EXACT_LITERAL
+    IP_ADDRESS: "IPV4 | IPV6 (choose by address family)"
+    SECRET: "AWS_ACCESS_KEY | API_SECRET_TOKEN | PEM_PRIVATE_KEY | JWT_TOKEN | AUTH_HEADER | DB_CONN_STRING | URL_WITH_CREDS (choose by secret_kind)"
+  corpus_labels_not_in_policy_v0_1:
+    INSURANCE_ID: "Not a distinct v0.1 policy entity. Treat as EXACT_LITERAL via customer dictionary, or add as a Tier 1 entity in v0.2 (decision needed)."
+    CURRENCY: "Exact literal / numeric value, not an identifier by itself. No default action; customer may add to exact-literal dictionary."
+    DATE: "Generic (non-DOB, non-clinical) date. Covered by CLINICAL_DATE when clinical; otherwise no default action."
+    ORG: "Organization names. Not a default v0.1 entity; FACILITY covers healthcare facilities."
+  action_aliases:
+    PSEUDONYMIZE: REDACT_REVERSIBLE
+    ESCAPE_PRESERVE: "pre_scan_escape stage (PLACEHOLDER_SPOOF cases)"
+  known_divergences:
+    - "Corpus labels SECRET as REDACT_IRREVERSIBLE; this policy BLOCKS credential entities in all profiles. Eval should score detection recall independently of action, and action agreement separately."
+    - "Corpus labels ROUTING as PSEUDONYMIZE; this policy uses REDACT_IRREVERSIBLE for BANK_ROUTING."
+    - "PLACEHOLDER_SPOOF is tier 0 in the corpus (pipeline stage, not an entity)."
+
+# LOCKED (feat/placeholder-p1-lock): canonical reversible placeholders are "§P<seq>"
+# (e.g. §P1) for the default per_request ephemeral RAM vault, and "§<8hex>" (e.g. §a7f3c910)
+# for opt-in session mode. "[[PII_TYPE_4HEX]]", "[[PII:<ENTITY>_<HMAC8>]]" and "<P:8hex>"
+# are retired as reversible defaults. "[[PII:<ENTITY>_REDACTED]]" remains the irreversible marker.
+# See placeholder_policy for the hard security conditions. Gateway config/code must converge
+# on this decision (current code still defaults to the retired angle format).

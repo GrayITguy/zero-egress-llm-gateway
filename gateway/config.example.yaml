@@ -1,0 +1,76 @@
+# Compliance-First AI Gateway v0.1 Configuration
+# Zero persistence, zero telemetry, RAM-only ephemeral vault by default.
+
+listen_addr: ":8080"
+admin_listen_addr: "127.0.0.1:9090"
+policy_profile: "hipaa-strict"
+max_sse_line_bytes: 1048576
+allow_insecure_upstreams: false
+allowed_upstream_hosts:
+  - "api.openai.com"
+  - "api.anthropic.com"
+  - "generativelanguage.googleapis.com"
+
+# Upstream provider base URLs (overridable via OPENAI_UPSTREAM_URL / ANTHROPIC_UPSTREAM_URL)
+openai_upstream_url: "https://api.openai.com"
+anthropic_upstream_url: "https://api.anthropic.com"
+
+# Timeouts & memory bounds
+upstream_timeout: 5m
+redaction_timeout: 250ms   # Fail-closed HTTP 503 if exceeded
+max_body_bytes: 16777216   # 16 MiB
+
+# Locked canonical placeholder & vault policy (CSA Gate 1.9 / 4.12):
+#   per_request (default): placeholder_format: "section_seq" (§P1, §P2, ...), RAM-only, TTL <= 120s
+#   session (opt-in):      placeholder_format: "section_hex" (§a7f3c910), requires tenant_api_keys,
+#                          absolute (non-sliding) session_ttl in [15m, 60m].
+#   Retired formats (angle, bracket) are rejected by config validation.
+vault_lifecycle: "per_request"
+session_mode_enabled: false
+placeholder_format: "section_seq"
+per_request_vault_ttl: 60s # Hard cap 120s per compliance spec
+
+# Opt-in session mode settings (only active when vault_lifecycle: "session" or session_mode_enabled: true).
+# Strictly absolute (non-sliding) TTL in [15m, 60m]; explicitly zeroed in RAM on eviction/expiry/shutdown.
+session_ttl: 30m
+max_sessions: 1000
+max_entries_per_session: 10000
+
+# Mandatory when session mode is enabled (no shared "default" tenant fallback):
+# tenant_api_keys:
+#   "gw_live_acme_secret_key": "acme-health"
+
+# Structured JSON stdout log level (debug | info | warn | error)
+# Logs metadata ONLY — never prompts, responses, auth headers, or PII.
+log_level: "info"
+
+# Optional per-tenant exact-literal Aho-Corasick dictionaries (REDACT_REVERSIBLE)
+tenant_dictionaries:
+  default:
+    case_insensitive: true
+    literals: []
+  # acme-health:
+  #   case_insensitive: true
+  #   literals:
+  #     - "Project Nighthawk"
+  #     - "Internal-Matter-88412"
+
+# Tier 2 NER sidecar over Unix Domain Socket (isolated container, network_mode: none).
+# hipaa-strict defaults to ner_required: true (fails closed HTTP 503 if sidecar unavailable);
+# enterprise-general defaults to ner_required: false (<5ms deterministic-only mode).
+ner:
+  enabled: false
+  # required: true # omit to inherit from policy_profile (true for hipaa-strict)
+  socket_path: "/var/run/cag/ner.sock"
+  timeout: 150ms              # End-to-end connect + write + read deadline (max 2s)
+  max_request_bytes: 262144   # 256 KiB
+  max_response_bytes: 262144  # 256 KiB
+  max_spans_per_segment: 512
+  min_confidence: 0.40
+  allowed_engines:
+    - "onnx-gliner-small-v2.1-int8"
+  expected_model_sha256: "c76c90920547fd937aaf505e7f2de5ec73168bf1c25abbb55a298104cb061400"
+  # Operator-verified static system prompt prefixes/hashes (KV-cache safe).
+  # NEVER skips user, assistant, or tool/function messages even if they match these bytes.
+  static_system_prefixes: []
+  static_system_sha256s: []

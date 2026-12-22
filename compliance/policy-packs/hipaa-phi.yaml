@@ -1,0 +1,47 @@
+schema_version: "0.1"
+pack_version: "0.1.0"
+id: "hipaa-phi"
+name: "HIPAA Safe Harbor PHI"
+brand: "HIPAA PHI"
+description: "Default regulated HIPAA Safe Harbor PHI policy pack (Pack #1). Matches hipaa-strict: high-recall Tier 1 + mandatory Tier 2 ONNX NER, irreversible removal of government/financial IDs, hard block on credentials."
+regulated: true
+ner_required: true
+audit_required: true
+min_confidence: 0.40
+tier1_deterministic:
+  SSN:              { action: REDACT_IRREVERSIBLE, min_confidence: 0.80, validators: [ssa_format_rules] }
+  EIN:              { action: REDACT_REVERSIBLE,   min_confidence: 0.85, context_required: true }
+  ITIN:             { action: REDACT_IRREVERSIBLE, min_confidence: 0.80 }
+  US_PASSPORT:      { action: REDACT_IRREVERSIBLE, min_confidence: 0.85, context_required: true }
+  DRIVERS_LICENSE:  { action: REDACT_IRREVERSIBLE, min_confidence: 0.85, context_required: true }
+  CREDIT_CARD_PAN:  { action: REDACT_IRREVERSIBLE, min_confidence: 0.80, validators: [luhn] }
+  BANK_ROUTING:     { action: REDACT_IRREVERSIBLE, min_confidence: 0.85, validators: [aba_checksum], context_required: true }
+  BANK_ACCOUNT:     { action: REDACT_IRREVERSIBLE, min_confidence: 0.85, context_required: true }
+  IBAN:             { action: REDACT_IRREVERSIBLE, min_confidence: 0.80, validators: [iban_mod97] }
+  AWS_ACCESS_KEY:   { action: BLOCK, min_confidence: 0.80 }
+  API_SECRET_TOKEN: { action: BLOCK, min_confidence: 0.80 }
+  PEM_PRIVATE_KEY:  { action: BLOCK, min_confidence: 0.99 }
+  JWT_TOKEN:        { action: BLOCK, min_confidence: 0.85 }
+  AUTH_HEADER:      { action: BLOCK, min_confidence: 0.85 }
+  DB_CONN_STRING:   { action: BLOCK, min_confidence: 0.85 }
+  URL_WITH_CREDS:   { action: BLOCK, min_confidence: 0.85 }
+  EMAIL:            { action: REDACT_REVERSIBLE, min_confidence: 0.80 }
+  PHONE:            { action: REDACT_REVERSIBLE, min_confidence: 0.80 }
+  IPV4:             { action: REDACT_REVERSIBLE, min_confidence: 0.85 }
+  IPV6:             { action: REDACT_REVERSIBLE, min_confidence: 0.85 }
+  MAC_ADDRESS:      { action: REDACT_REVERSIBLE, min_confidence: 0.85 }
+  NPI:              { action: REDACT_REVERSIBLE, min_confidence: 0.85, validators: [npi_luhn] }
+  DEA:              { action: REDACT_REVERSIBLE, min_confidence: 0.85, validators: [dea_checksum] }
+  MBI:              { action: REDACT_REVERSIBLE, min_confidence: 0.80 }
+  MRN:              { action: REDACT_REVERSIBLE, min_confidence: 0.80, customer_pattern_recommended: true }
+  ICD10_CODE:       { action: ALLOW, min_confidence: 0.90 }
+  CPT_CODE:         { action: ALLOW, min_confidence: 0.90 }
+  STREET_ADDRESS:   { action: REDACT_REVERSIBLE, min_confidence: 0.85 }
+  ZIP_CODE:         { action: REDACT_REVERSIBLE, min_confidence: 0.85, context_required: true }
+  EXACT_LITERAL:    { action: REDACT_REVERSIBLE, min_confidence: 1.00, source: "customer_dictionary", case_sensitive: false }
+tier2_ner:
+  PERSON:           { action: REDACT_REVERSIBLE, min_confidence: 0.40 }
+  DOB:              { action: REDACT_REVERSIBLE, min_confidence: 0.40 }
+  AGE_OVER_89:      { action: REDACT_REVERSIBLE, min_confidence: 0.45 }
+  CLINICAL_DATE:    { action: REDACT_REVERSIBLE, min_confidence: 0.45 }
+  FACILITY:         { action: REDACT_REVERSIBLE, min_confidence: 0.50 }
