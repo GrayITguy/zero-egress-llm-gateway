@@ -526,6 +526,22 @@ var nonAddressUnitWords = map[string]bool{
 	"mg": true, "ml": true, "lb": true, "lbs": true, "oz": true, "kg": true,
 }
 
+var streetUnitDesignators = map[string]bool{
+	"apt": true, "apt.": true, "apartment": true, "ste": true, "ste.": true, "suite": true,
+	"unit": true, "bldg": true, "bldg.": true, "building": true, "fl": true, "fl.": true,
+	"floor": true, "rm": true, "rm.": true, "room": true,
+}
+
+// ambiguousDurationSuffixes are street-suffix tokens (matched by the street regex) that are
+// ALSO common English duration nouns/verbs. CSA PR #7 B2: a duration phrase is skipped ONLY
+// when its trailing suffix is one of these ambiguous words. Unambiguous street suffixes
+// (Way, Rd, Road, Lane, Ln, Ave, Avenue, St, Street, Dr, Drive, Blvd, Ct, Court, Pl, Place,
+// Cir, Circle, Pkwy, Ter, Terrace, ...) are NEVER skipped, so "5 Min Way", "7 Day Rd",
+// "12 Step Lane", "3 Mile Rd" and "4 Second Ave" remain redacted as street addresses.
+var ambiguousDurationSuffixes = map[string]bool{
+	"walk": true, "drive": true, "run": true, "pass": true,
+}
+
 // isNonAddressDurationPhrase returns true when a candidate street-address match has only
 // duration/distance/quantity unit words between the leading number and the street suffix
 // (e.g. "5 min walk", "15 minutes drive"), preventing false positives on everyday prose.
@@ -539,10 +555,23 @@ func isNonAddressDurationPhrase(matched string) bool {
 	if firstLower == "p" || firstLower == "po" || firstLower == "p.o" {
 		return false
 	}
-	// Check words strictly between the leading house number (fields[0]) and the trailing
-	// suffix (fields[len-1], or before an optional unit designator).
-	// If the single middle token (or all middle tokens) is a duration/unit word, reject.
-	middle := fields[1 : len(fields)-1]
+	// Locate the trailing street-suffix token, skipping an optional trailing unit
+	// designator (e.g. "5 min walk Apt 2").
+	suffixIdx := len(fields) - 1
+	for k := 1; k < len(fields)-1; k++ {
+		w := strings.ToLower(strings.Trim(fields[k], ".,"))
+		if streetUnitDesignators[w] || strings.HasPrefix(fields[k], "#") {
+			suffixIdx = k - 1
+			break
+		}
+	}
+	suffix := strings.ToLower(strings.Trim(fields[suffixIdx], ".,"))
+	if !ambiguousDurationSuffixes[suffix] {
+		return false
+	}
+	// Check words strictly between the leading house number (fields[0]) and the suffix.
+	// If every middle token is a duration/unit word, treat it as a non-address phrase.
+	middle := fields[1:suffixIdx]
 	if len(middle) == 0 {
 		return false
 	}

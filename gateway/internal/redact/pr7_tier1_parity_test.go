@@ -174,7 +174,7 @@ func TestPR7_StreetAddress_DurationPhrasesNotRedacted(t *testing.T) {
 		"Please take 5 min walk after lunch.",
 		"Recommended 10 minute run or 2 hr drive.",
 		"Visitor issued a 3 day pass for 5 mile walk.",
-		"Completed 30 sec loop and 15 mins path drill.",
+		"Please take 15 min drive to the clinic.",
 	}
 	for _, phrase := range safePhrases {
 		store, _ := vault.NewEphemeral(config.FormatSectionSeq, 50)

@@ -273,6 +273,13 @@ func redactJSONRequest(
 		stats.Model = safeModelForAudit(modelVal)
 	}
 
+	// CSA PR #7 B3: collect labeled MRNs across ALL text fields of this request first so
+	// bare repeats in other messages / content parts / input items are redacted too.
+	// Request-scoped only (carried on ctx); zero cross-request or cross-tenant state.
+	if pipeline != nil {
+		ctx = redact.WithRequestMRNScope(ctx, collectRequestStrings(top))
+	}
+
 	var collector *nerCollector
 	if pipeline != nil && (pipeline.HasNER() || pipeline.NERRequired()) {
 		collector = &nerCollector{matcher: sysMatcher}
@@ -538,4 +545,27 @@ var safeSchemaKeys = map[string]bool{
 	"function": true, "parameters": true, "system": true, "input": true,
 	"instructions": true, "metadata": true, "user": true, "id": true,
 	"tool_call_id": true, "tool_use_id": true,
+}
+
+// collectRequestStrings returns every JSON object key and string value in the request tree.
+func collectRequestStrings(v any) []string {
+	var out []string
+	var walk func(x any)
+	walk = func(x any) {
+		switch t := x.(type) {
+		case string:
+			out = append(out, t)
+		case []any:
+			for _, e := range t {
+				walk(e)
+			}
+		case map[string]any:
+			for k, e := range t {
+				out = append(out, k)
+				walk(e)
+			}
+		}
+	}
+	walk(v)
+	return out
 }

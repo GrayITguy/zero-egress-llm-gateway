@@ -45,7 +45,4 @@ func TestHealthzAndBatchExposeEngineID(t *testing.T) {
 	if mc, ok := h["min_confidence"].(float64); !ok || mc <= 0 || mc > 1.0 {
 		t.Fatalf("healthz must expose valid min_confidence, got %#v", h["min_confidence"])
 	}
-	if false {
-		t.Fatalf("healthz must expose engine id, got %#v", h)
-	}
 }
