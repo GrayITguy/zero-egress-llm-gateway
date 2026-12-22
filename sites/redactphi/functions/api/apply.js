@@ -37,6 +37,8 @@ const KNOWN_FIELDS = new Set([
 
 const EMAIL_RE = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/;
 const CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
+// Unicode line/paragraph separators and bidi override/isolate controls: reject (never stored or emailed).
+const BIDI_SEP_RE = /[\u2028\u2029\u202A-\u202E\u2066-\u2069]/;
 
 function json(status, body, extraHeaders) {
   return new Response(JSON.stringify(body), {
@@ -61,6 +63,7 @@ function cleanText(value, max, opts) {
   const v = value.normalize("NFC").trim();
   if (v.length === 0 || v.length > max) return null;
   if (CONTROL_RE.test(v)) return null;
+  if (BIDI_SEP_RE.test(v)) return null;
   if (!multiline && /[\r\n]/.test(v)) return null;
   return v;
 }
@@ -94,7 +97,7 @@ async function readBodyLimited(request) {
 
 function originAllowed(request) {
   const origin = request.headers.get("Origin");
-  if (!origin) return true; // clients that do not send Origin
+  if (!origin) return false; // browser-only endpoint: a missing Origin is rejected
   let u;
   try { u = new URL(origin); } catch (_) { return false; }
   if (ALLOWED_HOSTS.has(u.hostname) && u.protocol === "https:") return true;
@@ -113,7 +116,20 @@ async function fetchWithTimeout(url, init) {
   }
 }
 
-async function verifyTurnstile(secret, token, ip) {
+function isPreviewHost(hostname) {
+  return hostname.endsWith(".pages.dev") || hostname === "localhost" || hostname === "127.0.0.1";
+}
+
+// The Turnstile token must have been issued for the site it is submitted to.
+function turnstileHostnameAllowed(hostname, request) {
+  if (typeof hostname !== "string" || hostname === "") return false;
+  const h = hostname.toLowerCase();
+  const selfHost = new URL(request.url).hostname.toLowerCase();
+  if (isPreviewHost(selfHost)) return h === selfHost; // preview / local dev: only its own hostname
+  return ALLOWED_HOSTS.has(selfHost) && ALLOWED_HOSTS.has(h);
+}
+
+async function verifyTurnstile(secret, token, ip, request) {
   const form = new URLSearchParams();
   form.set("secret", secret);
   form.set("response", token);
@@ -123,9 +139,12 @@ async function verifyTurnstile(secret, token, ip) {
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: form.toString(),
   });
+  if (res.status >= 500) return "unavailable"; // Turnstile outage: fail closed with 503
   if (!res.ok) return false;
   const data = await res.json();
-  return !!data && data.success === true;
+  if (!data || data.success !== true) return false;
+  if (!turnstileHostnameAllowed(data.hostname, request)) return false;
+  return true;
 }
 
 function leadText(lead, meta) {
@@ -264,9 +283,13 @@ export async function onRequest(context) {
 
   let verified = false;
   try {
-    verified = await verifyTurnstile(env.TURNSTILE_SECRET_KEY, token, request.headers.get("CF-Connecting-IP"));
+    verified = await verifyTurnstile(env.TURNSTILE_SECRET_KEY, token, request.headers.get("CF-Connecting-IP"), request);
   } catch (_) {
     console.error("apply: turnstile verification error");
+    return fail(503, "unavailable");
+  }
+  if (verified === "unavailable") {
+    console.error("apply: turnstile verification unavailable");
     return fail(503, "unavailable");
   }
   if (!verified) return fail(403, "verification_failed");

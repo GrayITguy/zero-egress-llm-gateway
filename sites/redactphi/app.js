@@ -48,7 +48,7 @@
       inbound: [
         ["k", "system:"], ["t", " "], ["sys", "You are a claims triage agent. Classify denial risk and cite the reason."], ["t", "\n"],
         ["k", "user:"], ["t", " {\"claim_id\": \""], ["phi", "CLM-2026-118420"], ["t", "\", \"patient\": \""], ["phi", "Rosa Delgado"],
-        ["t", "\", \"dob\": \""], ["phi", "1951-01-09"], ["t", "\", \"address\": \""], ["phi", "418 Peachtree Demo Ln, Atlanta, GA 30309"],
+        ["t", "\", \"dob\": \""], ["phi", "1951-01-09"], ["t", "\", \"address\": \""], ["phi", "418 Larimer Demo St, Denver, CO 80202"],
         ["t", "\", \"service_date\": \""], ["phi", "2026-10-15"], ["t", "\", \"icd10\": \"I50.9\", \"cpt\": \"93000\", \"charge_usd\": 412.00}"]
       ],
       outbound: [
