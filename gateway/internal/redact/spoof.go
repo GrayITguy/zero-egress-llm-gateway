@@ -7,11 +7,12 @@ import (
 )
 
 // All 5 inbound anti-spoofing patterns required by CSA Gate 1.9 / 4.12:
-//   1. §P[0-9a-fA-F]+   (e.g. §P1 -> §~P1; retired §P<hex> like §Pa1b2c3d4 -> §~Pa1b2c3d4)
-//   2. §[0-9a-fA-F]{4,} (e.g. §a7f3c910 -> §~a7f3c910)
-//   3. <P:              (e.g. <P:a7f3c910> -> <~P:a7f3c910>)
-//   4. [[PII:           (e.g. [[PII:EMAIL:a1b2]] -> [[~PII:EMAIL:a1b2]])
-//   5. [[PII_           (e.g. [[PII_EMAIL_A1B2]] -> [[~PII_EMAIL_A1B2]])
+//  1. §P[0-9a-fA-F]+   (e.g. §P1 -> §~P1; retired §P<hex> like §Pa1b2c3d4 -> §~Pa1b2c3d4)
+//  2. §[0-9a-fA-F]{4,} (e.g. §a7f3c910 -> §~a7f3c910)
+//  3. <P:              (e.g. <P:a7f3c910> -> <~P:a7f3c910>)
+//  4. [[PII:           (e.g. [[PII:EMAIL:a1b2]] -> [[~PII:EMAIL:a1b2]])
+//  5. [[PII_           (e.g. [[PII_EMAIL_A1B2]] -> [[~PII_EMAIL_A1B2]])
+//
 // Legal prose like "§ 164.514" has whitespace after § and is never matched.
 var (
 	reSpoofSectionSeq = regexp.MustCompile("§(~*)P([0-9a-fA-F]+)")

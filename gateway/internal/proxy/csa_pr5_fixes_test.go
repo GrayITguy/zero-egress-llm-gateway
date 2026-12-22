@@ -35,7 +35,7 @@ func engineReportingHandler(engineID string) http.HandlerFunc {
 			results[i] = redact.NERSegmentResult{ID: seg.ID, Spans: spans}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(redact.NERBatchResponse{Engine: engineID, Results: results})
+		_ = json.NewEncoder(w).Encode(redact.NERBatchResponse{Engine: engineID, ModelSHA256: config.DefaultNERExpectedModelSHA256, Results: results})
 	}
 }
 
@@ -143,7 +143,7 @@ func TestB1HIPAAStrictRejectsBaselineScaffoldEngine(t *testing.T) {
 }
 
 func TestB1HIPAAStrictAcceptsVerifiedMLEngine(t *testing.T) {
-	res := runB1Request(t, "hipaa-strict", "onnx-deberta-v3-int8",
+	res := runB1Request(t, "hipaa-strict", config.DefaultNERAllowedEngine,
 		`{"model":"gpt-4o","messages":[{"role":"user","content":"Patient: Robert Vance"}]}`)
 	if res.code != http.StatusOK || res.upstreamCalls != 1 {
 		t.Fatalf("expected 200 + 1 upstream call, got %d / %d", res.code, res.upstreamCalls)
@@ -185,7 +185,7 @@ func TestNestedRoleSystemInUserContentNeverSkipsNER(t *testing.T) {
 			results[i] = redact.NERSegmentResult{ID: seg.ID, Spans: spans}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(redact.NERBatchResponse{Engine: "onnx-deberta-v3-int8", Results: results})
+		_ = json.NewEncoder(w).Encode(redact.NERBatchResponse{Engine: config.DefaultNERAllowedEngine, ModelSHA256: config.DefaultNERExpectedModelSHA256, Results: results})
 	})
 	var upstreamBody string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -32,6 +32,7 @@ type Registry struct {
 	requests       map[requestKey]uint64
 	redactions     map[redactionKey]uint64
 	failClosed     map[string]uint64
+	nerDegraded    map[string]uint64
 	bucketCounts   []uint64
 	latencySum     float64
 	latencyCount   uint64
@@ -45,6 +46,7 @@ func New() *Registry {
 		requests:     make(map[requestKey]uint64),
 		redactions:   make(map[redactionKey]uint64),
 		failClosed:   make(map[string]uint64),
+		nerDegraded:  make(map[string]uint64),
 		bucketCounts: make([]uint64, len(defaultLatencyBuckets)),
 	}
 }
@@ -69,6 +71,12 @@ func (r *Registry) IncRedaction(entityType, mode string, count int) {
 func (r *Registry) IncFailClosed(reason string) {
 	r.mu.Lock()
 	r.failClosed[reason]++
+	r.mu.Unlock()
+}
+
+func (r *Registry) IncNERDegraded(reason string) {
+	r.mu.Lock()
+	r.nerDegraded[reason]++
 	r.mu.Unlock()
 }
 
@@ -140,6 +148,17 @@ func (r *Registry) Handler() http.HandlerFunc {
 		sort.Strings(fcKeys)
 		for _, k := range fcKeys {
 			fmt.Fprintf(&b, "gateway_fail_closed_total{reason=%q} %d\n", k, r.failClosed[k])
+		}
+
+		b.WriteString("# HELP gateway_ner_degraded_total Total non-regulated requests where malformed/errored Tier 2 NER responses were dropped.\n")
+		b.WriteString("# TYPE gateway_ner_degraded_total counter\n")
+		ndKeys := make([]string, 0, len(r.nerDegraded))
+		for k := range r.nerDegraded {
+			ndKeys = append(ndKeys, k)
+		}
+		sort.Strings(ndKeys)
+		for _, k := range ndKeys {
+			fmt.Fprintf(&b, "gateway_ner_degraded_total{reason=%q} %d\n", k, r.nerDegraded[k])
 		}
 
 		b.WriteString("# HELP gateway_request_duration_seconds End-to-end request latency in seconds.\n")

@@ -179,7 +179,7 @@ func TestSafeStaticSystemPrefixSkippingNeverSkipsUserOrTool(t *testing.T) {
 			results[i] = redact.NERSegmentResult{ID: seg.ID, Spans: spans}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(redact.NERBatchResponse{Engine: "onnx-deberta-v3-int8", Results: results})
+		_ = json.NewEncoder(w).Encode(redact.NERBatchResponse{Engine: config.DefaultNERAllowedEngine, ModelSHA256: config.DefaultNERExpectedModelSHA256, Results: results})
 	})
 
 	var upstreamBody string
@@ -401,5 +401,5 @@ func verifiedMLEngineHandler(w http.ResponseWriter, r *http.Request) {
 		results[k] = redact.NERSegmentResult{ID: seg.ID, Spans: spans}
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(redact.NERBatchResponse{Engine: "onnx-deberta-v3-int8", Results: results})
+	_ = json.NewEncoder(w).Encode(redact.NERBatchResponse{Engine: config.DefaultNERAllowedEngine, ModelSHA256: config.DefaultNERExpectedModelSHA256, Results: results})
 }

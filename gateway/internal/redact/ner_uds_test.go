@@ -249,8 +249,9 @@ func TestPipelineSendsOnlyPostTier1ProseToSidecar(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(NERBatchResponse{
-			Engine:  "onnx-deberta-v3-int8",
-			Results: []NERSegmentResult{{ID: 0, Spans: spans}},
+			Engine:      config.DefaultNERAllowedEngine,
+			ModelSHA256: config.DefaultNERExpectedModelSHA256,
+			Results:     []NERSegmentResult{{ID: 0, Spans: spans}},
 		})
 	})
 

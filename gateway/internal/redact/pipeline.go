@@ -63,12 +63,15 @@ type NERSegmentTask struct {
 // Pipeline executes Tier 1 deterministic redaction followed by isolated post-Tier-1 Tier 2 NER
 // with strict fail-closed & policy enforcement.
 type Pipeline struct {
-	timeout     time.Duration
-	tenantAC    map[string]*AhoCorasick
-	ner         NERDetector
-	nerRequired bool
-	policy      *policy.ActivePolicy
-	beforeHook  func(ctx context.Context) error
+	timeout                time.Duration
+	tenantAC               map[string]*AhoCorasick
+	ner                    NERDetector
+	nerRequired            bool
+	nerAllowedEngines      []string
+	nerExpectedModelSHA256 string
+	nerDegradedHook        func(reason, engine string)
+	policy                 *policy.ActivePolicy
+	beforeHook             func(ctx context.Context) error
 }
 
 // NewPipeline compiles per-tenant Aho-Corasick dictionaries and prepares the redaction pipeline
@@ -93,11 +96,13 @@ func NewPipelineWithPolicy(timeout time.Duration, dicts map[string]config.Tenant
 		}
 	}
 	return &Pipeline{
-		timeout:     timeout,
-		tenantAC:    compiled,
-		ner:         ner,
-		nerRequired: pol.NERRequired,
-		policy:      pol,
+		timeout:                timeout,
+		tenantAC:               compiled,
+		ner:                    ner,
+		nerRequired:            pol.NERRequired,
+		nerAllowedEngines:      []string{config.DefaultNERAllowedEngine},
+		nerExpectedModelSHA256: config.DefaultNERExpectedModelSHA256,
+		policy:                 pol,
 	}
 }
 
@@ -115,6 +120,30 @@ func (p *Pipeline) NERRequired() bool {
 func (p *Pipeline) SetNERRequired(required bool) {
 	if p != nil {
 		p.nerRequired = required
+	}
+}
+
+// SetNERVerification configures the exact allowed ML engine IDs and pinned expected
+// weights SHA-256 enforced when ner_required is true (CSA Carry-Forward #1).
+func (p *Pipeline) SetNERVerification(allowedEngines []string, expectedModelSHA256 string) {
+	if p == nil {
+		return
+	}
+	if len(allowedEngines) > 0 {
+		cp := make([]string, len(allowedEngines))
+		copy(cp, allowedEngines)
+		p.nerAllowedEngines = cp
+	}
+	if strings.TrimSpace(expectedModelSHA256) != "" {
+		p.nerExpectedModelSHA256 = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(expectedModelSHA256)), "sha256:")
+	}
+}
+
+// SetNERDegradedHook registers a callback invoked whenever a non-regulated policy
+// (ner_required: false) drops a malformed/errored NER response (CSA Carry-Forward #2).
+func (p *Pipeline) SetNERDegradedHook(fn func(reason, engine string)) {
+	if p != nil {
+		p.nerDegradedHook = fn
 	}
 }
 
@@ -269,10 +298,17 @@ func (p *Pipeline) ApplyNERBatch(ctx context.Context, segments []NERSegmentTask,
 		return out
 	}
 
+	notifyDegraded := func(reason, eng string) {
+		if p.nerDegradedHook != nil {
+			p.nerDegradedHook(reason, eng)
+		}
+	}
+
 	if p.ner == nil {
 		if p.nerRequired {
 			return nil, fmt.Errorf("%w: tier 2 ner required by policy %q but sidecar is unavailable", ErrFailClosed, p.policy.ProfileID)
 		}
+		notifyDegraded("sidecar_unavailable", "")
 		return passthrough(), nil
 	}
 
@@ -283,6 +319,7 @@ func (p *Pipeline) ApplyNERBatch(ctx context.Context, segments []NERSegmentTask,
 		if p.nerRequired {
 			return nil, fmt.Errorf("%w: %v", ErrFailClosed, err)
 		}
+		notifyDegraded("context_expired", "")
 		return passthrough(), nil
 	}
 
@@ -292,11 +329,14 @@ func (p *Pipeline) ApplyNERBatch(ctx context.Context, segments []NERSegmentTask,
 	}
 
 	var batchSpans [][]Span
-	engine := ""
-	engineKnown := false
-	if reporter, ok := p.ner.(EngineReporter); ok {
-		batchSpans, engine, err = reporter.DetectBatchWithEngine(rctx, texts)
-		engineKnown = true
+	var meta NERMetadata
+	metaKnown := false
+	if metaRep, ok := p.ner.(EngineMetadataReporter); ok {
+		batchSpans, meta, err = metaRep.DetectBatchWithMeta(rctx, texts)
+		metaKnown = true
+	} else if reporter, ok := p.ner.(EngineReporter); ok {
+		batchSpans, meta.Engine, err = reporter.DetectBatchWithEngine(rctx, texts)
+		metaKnown = true
 	} else if batcher, ok := p.ner.(BatchNERDetector); ok {
 		batchSpans, err = batcher.DetectBatch(rctx, texts)
 	} else {
@@ -312,19 +352,24 @@ func (p *Pipeline) ApplyNERBatch(ctx context.Context, segments []NERSegmentTask,
 		if p.nerRequired {
 			return nil, fmt.Errorf("%w: ner: %v", ErrFailClosed, err)
 		}
+		notifyDegraded(classifyNERDegradedReason(err), meta.Engine)
 		return passthrough(), nil
 	}
-	// CSA B1 (Path b): when the policy requires Tier 2 NER, only a verified ML engine
-	// (e.g. "onnx-*", delivered in PR #6) satisfies the requirement. The PR #5 scaffold
-	// engine "baseline-pure-go-v0.1", stub/test engines, or detectors that do not report
-	// an engine identifier fail closed. Non-required profiles accept the scaffold best-effort.
-	if err == nil && p.nerRequired && (!engineKnown || !IsVerifiedMLEngine(engine)) {
-		return nil, fmt.Errorf("%w: %v", ErrFailClosed, ErrNEREngineNotVerifiedML)
+	// CSA Carry-Forward #1: when the policy requires Tier 2 NER, bind acceptance to
+	// an exact engine ID allowlist AND a pinned expected weights SHA-256 (constant-time).
+	if p.nerRequired {
+		if !metaKnown || !IsAllowedMLEngine(meta.Engine, p.nerAllowedEngines) {
+			return nil, fmt.Errorf("%w: %v", ErrFailClosed, ErrNEREngineNotVerifiedML)
+		}
+		if !VerifyModelSHA256Match(meta.ModelSHA256, p.nerExpectedModelSHA256) {
+			return nil, fmt.Errorf("%w: %v", ErrFailClosed, ErrNERModelSHA256Mismatch)
+		}
 	}
 	if len(batchSpans) != len(segments) {
 		if p.nerRequired {
 			return nil, fmt.Errorf("%w: ner result count mismatch (%d != %d)", ErrFailClosed, len(batchSpans), len(segments))
 		}
+		notifyDegraded("result_count_mismatch", meta.Engine)
 		return passthrough(), nil
 	}
 
@@ -520,4 +565,33 @@ func resolveOverlaps(spans []Span) []Span {
 		return selected[i].Start < selected[j].Start
 	})
 	return selected
+}
+
+func classifyNERDegradedReason(err error) string {
+	switch {
+	case errors.Is(err, ErrNERMalformedResponse):
+		return "malformed_response"
+	case errors.Is(err, ErrNERInvalidSpanBounds), errors.Is(err, ErrNERInvalidUTF8Boundary):
+		return "invalid_span_bounds"
+	case errors.Is(err, ErrNERDisallowedEntityType):
+		return "disallowed_entity_type"
+	case errors.Is(err, ErrNERInvalidScore):
+		return "invalid_score"
+	case errors.Is(err, ErrNERSpanOverlapsPlaceholder):
+		return "placeholder_overlap"
+	case errors.Is(err, ErrNERTooManySpans):
+		return "too_many_spans"
+	case errors.Is(err, ErrNERResponseTooLarge):
+		return "response_too_large"
+	case errors.Is(err, ErrNERRequestTooLarge):
+		return "request_too_large"
+	case errors.Is(err, ErrNERInvalidEngineID), errors.Is(err, ErrNERInvalidModelSHA256):
+		return "invalid_metadata"
+	case errors.Is(err, ErrNERUnexpectedStatus):
+		return "unexpected_status"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	default:
+		return "rpc_error"
+	}
 }

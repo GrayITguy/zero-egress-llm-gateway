@@ -94,11 +94,11 @@ func IsBlockedIP(ip net.IP) bool {
 }
 
 type Gateway struct {
-	cfg      *config.Config
-	pipeline *redact.Pipeline
-	sessions *vault.SessionManager
-	metrics  *metrics.Registry
-	logger   *slog.Logger
+	cfg        *config.Config
+	pipeline   *redact.Pipeline
+	sessions   *vault.SessionManager
+	metrics    *metrics.Registry
+	logger     *slog.Logger
 	audit      *audit.Logger
 	client     *http.Client
 	sysMatcher *staticSystemMatcher
@@ -178,8 +178,24 @@ func NewWithAudit(
 
 	// Explicit config may only tighten NER enforcement; it never downgrades a policy
 	// profile whose ner_required is true (startup validation rejects that case outright).
-	if cfg.NER.Required != nil && pipeline != nil && (*cfg.NER.Required || !pipeline.NERRequired()) {
-		pipeline.SetNERRequired(*cfg.NER.Required)
+	if pipeline != nil {
+		if cfg.NER.Required != nil && (*cfg.NER.Required || !pipeline.NERRequired()) {
+			pipeline.SetNERRequired(*cfg.NER.Required)
+		}
+		pipeline.SetNERVerification(cfg.NER.AllowedEngines, cfg.NER.ExpectedModelSHA256)
+		profileID := cfg.PolicyProfile
+		pipeline.SetNERDegradedHook(func(reason, engine string) {
+			if reg != nil {
+				reg.IncNERDegraded(reason)
+			}
+			if logger != nil {
+				logger.Warn("ner_response_dropped",
+					slog.String("reason", reason),
+					slog.String("engine", engine),
+					slog.String("policy_profile", profileID),
+				)
+			}
+		})
 	}
 	return &Gateway{
 		cfg:        cfg,

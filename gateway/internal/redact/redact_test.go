@@ -140,7 +140,11 @@ func TestReversibleHealthcarePIIAndNewTier1Detectors(t *testing.T) {
 			Literals:        []string{"Project Nighthawk", "Nighthawk"},
 		},
 	}
-	p := func() *Pipeline { p := NewPipeline(250*time.Millisecond, dicts, nil); p.SetNERRequired(false); return p }()
+	p := func() *Pipeline {
+		p := NewPipeline(250*time.Millisecond, dicts, nil)
+		p.SetNERRequired(false)
+		return p
+	}()
 	v, err := vault.NewEphemeral(config.FormatSectionSeq, 100)
 	if err != nil {
 		t.Fatal(err)

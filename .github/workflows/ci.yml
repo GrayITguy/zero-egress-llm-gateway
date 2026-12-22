@@ -80,7 +80,14 @@ jobs:
 
       - name: Run Trivy filesystem scan (NVD all severities, no ignores)
         run: |
-          trivy fs             --scanners vuln             --vuln-severity-source nvd             --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL             --ignore-unfixed=false             --ignorefile /dev/null             --exit-code 1             .
+          trivy fs \
+            --scanners vuln \
+            --vuln-severity-source nvd \
+            --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL \
+            --ignore-unfixed=false \
+            --ignorefile /dev/null \
+            --exit-code 1 \
+            .
 
       - name: Build Docker images (gateway + ner-sidecar)
         run: |
@@ -95,18 +102,154 @@ jobs:
 
       - name: Run Trivy container image scan (NVD all severities, no ignores)
         run: |
-          trivy image             --scanners vuln             --vuln-severity-source nvd             --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL             --ignore-unfixed=false             --ignorefile /dev/null             --exit-code 1             compliance-gateway:ci
-          trivy image             --scanners vuln             --vuln-severity-source nvd             --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL             --ignore-unfixed=false             --ignorefile /dev/null             --exit-code 1             compliance-ner-sidecar:ci
+          trivy image \
+            --scanners vuln \
+            --vuln-severity-source nvd \
+            --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL \
+            --ignore-unfixed=false \
+            --ignorefile /dev/null \
+            --exit-code 1 \
+            compliance-gateway:ci
+          trivy image \
+            --scanners vuln \
+            --vuln-severity-source nvd \
+            --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL \
+            --ignore-unfixed=false \
+            --ignorefile /dev/null \
+            --exit-code 1 \
+            compliance-ner-sidecar:ci
 
-      - name: Generate CycloneDX SBOM with Syft & scan SBOM with Trivy
+      - name: Generate CycloneDX SBOM (Option A Full Transparency) & scan with Trivy
         run: |
           curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sudo sh -s -- -b /usr/local/bin
           syft compliance-gateway:ci -o cyclonedx-json=sbom.cdx.json
           test -s sbom.cdx.json
           trivy sbom --vuln-severity-source nvd --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL --ignore-unfixed=false --ignorefile /dev/null --exit-code 1 sbom.cdx.json
+
           syft compliance-ner-sidecar:ci -o cyclonedx-json=sbom-ner-sidecar.cdx.json
           test -s sbom-ner-sidecar.cdx.json
-          trivy sbom --vuln-severity-source nvd --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL --ignore-unfixed=false --ignorefile /dev/null --exit-code 1 sbom-ner-sidecar.cdx.json
+
+          # Option A: Extract native runtime library provenance from FROM scratch image and
+          # merge onnxruntime@1.32.0 + exact Debian libc6/libstdc++6/libgcc-s1 PURLs + SHA-256
+          # digests into sbom-ner-sidecar.cdx.json so nothing is hidden from Syft or Trivy.
+          docker create --name ner-sidecar-prov compliance-ner-sidecar:ci
+          docker cp ner-sidecar-prov:/etc/cag-native-provenance.json ./cag-native-provenance.json
+          docker rm ner-sidecar-prov
+          echo "=== Option A Native Runtime Provenance ==="
+          cat ./cag-native-provenance.json
+
+          python3 - <<'PY'
+          import json
+          with open("sbom-ner-sidecar.cdx.json") as f:
+              sbom = json.load(f)
+          with open("cag-native-provenance.json") as f:
+              prov = json.load(f)
+
+          comps = sbom.setdefault("components", [])
+          existing_purls = {c.get("purl") for c in comps if c.get("purl")}
+
+          # 1. Microsoft ONNX Runtime C API shared library
+          ort = prov["onnxruntime"]
+          ort_purl = f"pkg:generic/microsoft/onnxruntime@{ort['version']}?arch={prov['arch']}"
+          if ort_purl not in existing_purls:
+              comps.append({
+                  "bom-ref": ort_purl,
+                  "type": "library",
+                  "name": "onnxruntime",
+                  "group": "microsoft",
+                  "version": ort["version"],
+                  "purl": ort_purl,
+                  "hashes": [{"alg": "SHA-256", "content": ort["so_sha256"]}],
+                  "properties": [
+                      {"name": "cag:provenance", "value": "option-a-native-runtime"},
+                      {"name": "cag:so_path", "value": ort["so_path"]},
+                      {"name": "cag:tarball_sha256", "value": ort["tarball_sha256"]},
+                  ],
+              })
+
+          # 2. Declare the Debian release the native .so files came from. Without an
+          #    operating-system component Trivy reports OS family "none" and silently
+          #    skips the pkg:deb components below, so the audit would not cover them.
+          distro_id = prov["distro_id"]
+          distro_ver = prov["distro_version_id"]
+          if not any(c.get("type") == "operating-system" for c in comps):
+              comps.append({
+                  "bom-ref": f"os-{distro_id}-{distro_ver}",
+                  "type": "operating-system",
+                  "name": distro_id,
+                  "version": distro_ver,
+                  "properties": [
+                      {"name": "cag:provenance", "value": "option-a-native-runtime"},
+                      {"name": "cag:distro_codename", "value": prov.get("distro_codename", "")},
+                  ],
+              })
+
+          # 3. Native Debian C/C++ runtime libraries copied into FROM scratch
+          arch = prov["arch"]
+          for pkg in prov["debian_packages"]:
+              purl = f"pkg:deb/{distro_id}/{pkg['name']}@{pkg['version']}?arch={arch}&distro={distro_id}-{distro_ver}"
+              if purl not in existing_purls:
+                  hashes = [{"alg": "SHA-256", "content": fobj["sha256"]} for fobj in pkg["files"]]
+                  props = [{"name": "cag:provenance", "value": "option-a-native-runtime"}]
+                  for fobj in pkg["files"]:
+                      props.append({"name": "cag:so_path", "value": fobj["path"]})
+                  comps.append({
+                      "bom-ref": purl,
+                      "type": "library",
+                      "name": pkg["name"],
+                      "version": pkg["version"],
+                      "purl": purl,
+                      "hashes": hashes[:1],
+                      "properties": props,
+                  })
+
+          with open("sbom-ner-sidecar.cdx.json", "w") as f:
+              json.dump(sbom, f, indent=2)
+          print(f"Enriched sbom-ner-sidecar.cdx.json with {len(prov['debian_packages']) + 1} native components (total={len(comps)}).")
+          PY
+
+          echo "=== Trivy SBOM Audit on Enriched ner-sidecar CycloneDX SBOM ==="
+          trivy sbom \
+            --vuln-severity-source nvd \
+            --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL \
+            --ignore-unfixed=false \
+            --ignorefile /dev/null \
+            --list-all-pkgs \
+            --exit-code 1 \
+            sbom-ner-sidecar.cdx.json
+
+          # Fail closed if Trivy did not actually evaluate the Debian native libraries.
+          trivy sbom --quiet --format json --list-all-pkgs sbom-ner-sidecar.cdx.json > /tmp/ner-sbom-audit.json
+          python3 - <<'PYEOF'
+          import json, sys
+          res = json.load(open("/tmp/ner-sbom-audit.json")).get("Results", [])
+          scanned = {p["Name"] for r in res if r.get("Class") == "os-pkgs" for p in (r.get("Packages") or [])}
+          required = {"libc6", "libstdc++6", "libgcc-s1"}
+          missing = sorted(required - scanned)
+          print("Debian native packages evaluated by trivy sbom:", sorted(scanned))
+          if missing:
+              print("ERROR: trivy sbom did not evaluate:", missing, file=sys.stderr)
+              sys.exit(1)
+          PYEOF
+
+      - name: Smoke test ner-sidecar FROM scratch runtime (ONNX Runtime linkage, UID 65532)
+        if: always()
+        run: |
+          docker image inspect compliance-ner-sidecar:ci --format 'image_id={{.Id}} user={{.Config.User}} entrypoint={{json .Config.Entrypoint}}'
+          docker create --name ner-sidecar-fs compliance-ner-sidecar:ci
+          echo '--- ner-sidecar image filesystem ---'
+          docker export ner-sidecar-fs | tar -tv
+          docker rm ner-sidecar-fs
+          echo '--- runtime linkage ---'
+          ldd_out="$(docker run --rm --network none --user 65532:65532 --entrypoint /lib64/ld-linux-x86-64.so.2 compliance-ner-sidecar:ci --list /ner-sidecar)"
+          echo "$ldd_out"
+          if echo "$ldd_out" | grep -q 'not found'; then echo 'ERROR: unresolved shared library in ner-sidecar image' >&2; exit 1; fi
+          out="$(docker run --rm --network none --user 65532:65532 --read-only compliance-ner-sidecar:ci --version)"
+          echo "$out"
+          echo "$out" | grep -q 'onnxruntime=1\.32\.0'
+          echo "$out" | grep -q 'engine=onnx-gliner-small-v2\.1-int8'
+          echo "$out" | grep -q 'uid=65532 gid=65532'
+          echo 'PASS: libonnxruntime.so loaded and executed inside FROM scratch as UID 65532'
 
       - name: Upload CycloneDX SBOM artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -115,6 +258,7 @@ jobs:
           path: |
             gateway/sbom.cdx.json
             gateway/sbom-ner-sidecar.cdx.json
+            gateway/cag-native-provenance.json
 
       - name: Run gitleaks secret scan
         uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
