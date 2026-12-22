@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RedactPHI by DefaultSecured | Self-Hosted PHI Redaction Gateway for LLM Apps</title>
+  <meta name="description" content="Self-hosted Docker airlock in your VPC in front of OpenAI, Anthropic, and Google. Keep the BAA. Still never send PHI.">
+  <link rel="canonical" href="https://redactphi.com/">
+  <meta name="robots" content="index, follow">
+  <meta name="theme-color" content="#0b1220">
+  <meta name="turnstile-sitekey" content="REPLACE_WITH_TURNSTILE_SITE_KEY">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="RedactPHI by DefaultSecured | Self-Hosted PHI Redaction Gateway for LLM Apps">
+  <meta property="og:description" content="Self-hosted Docker airlock in your VPC in front of OpenAI, Anthropic, and Google. Keep the BAA. Still never send PHI.">
+  <meta property="og:url" content="https://redactphi.com/">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+  <script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <div class="telemetry-rail" role="region" aria-label="Build telemetry">
+    <ul class="rail-list">
+      <li><span class="dot" aria-hidden="true"></span><code>FROM scratch · pure-Go core (2 deps)</code></li>
+      <li><code>NER sidecar: --network none</code></li>
+      <li><code>0 CVEs · 0 waivers</code></li>
+      <li><code>Fail-closed hipaa-strict</code></li>
+    </ul>
+  </div>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="/" aria-label="RedactPHI by DefaultSecured home">
+        <svg class="brand-mark" viewBox="0 0 32 32" width="28" height="28" aria-hidden="true" focusable="false">
+          <path d="M16 2 28 7v9c0 7-5 12-12 14C9 28 4 23 4 16V7z" fill="none" stroke="currentColor" stroke-width="2"/>
+          <path d="M9 13h14M9 19h14" stroke="currentColor" stroke-width="2"/>
+          <rect x="13" y="11" width="6" height="10" fill="#0b1220" stroke="currentColor" stroke-width="1.5"/>
+        </svg>
+        <span class="brand-name">RedactPHI</span>
+        <span class="brand-by">by DefaultSecured</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="#airlock-diff">Airlock Diff</a>
+        <a href="#security">Security</a>
+        <a href="#founding-alpha">Founding Alpha</a>
+        <a class="btn btn-small" href="#apply-alpha">Apply</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <!-- Section 1: Hero (Phase 1 Hybrid) -->
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="wrap">
+        <div class="hero-copy">
+          <p class="eyebrow">RedactPHI by DefaultSecured</p>
+          <h1 id="hero-title">Keep the BAA. Still never send PHI.</h1>
+          <p class="subhead">Self-hosted Docker proxy in your VPC in front of OpenAI, Anthropic, and Google. Swaps PHI for reversible RAM-only placeholders (§P1), compresses variable context without breaking prompt caches, and restores exact values in the stream.</p>
+          <div class="cta-row">
+            <a class="btn btn-primary" href="#apply-alpha">Apply for a 30-Day Founding Alpha</a>
+            <a class="btn btn-ghost" href="#airlock-diff">Inspect the Airlock Diff</a>
+          </div>
+        </div>
+
+        <dl class="proof-strip" aria-label="Verified benchmark results">
+          <div class="proof">
+            <dt class="proof-value">98.37%</dt>
+            <dd class="proof-label">Live hybrid recall (<code>100%</code> Tier 1 · <code>100%</code> ICD-10/CPT on 275-prompt corpus)</dd>
+          </div>
+          <div class="proof">
+            <dt class="proof-value">37.8 ms p50</dt>
+            <dd class="proof-label">Healthcare prose NER latency (<code>61.3 ms p95</code> · <code>586 MB</code> peak RSS)</dd>
+          </div>
+          <div class="proof">
+            <dt class="proof-value">0 CVEs</dt>
+            <dd class="proof-label">Zero <code>.trivyignore</code> waivers · CycloneDX SBOM · keyed Cosign verification</dd>
+          </div>
+        </dl>
+
+        <!-- Interactive Airlock Diff -->
+        <div class="airlock" id="airlock-diff" data-healthy="Gateway: HEALTHY" data-fault="Gateway: FAILED CLOSED" aria-labelledby="airlock-title">
+          <div class="airlock-head">
+            <div>
+              <h2 id="airlock-title" class="airlock-title">Airlock Diff</h2>
+              <p class="airlock-note">Synthetic clinical note — never real PHI. Illustrative walkthrough of one request.</p>
+            </div>
+            <div class="airlock-controls">
+              <div class="sample-switch" role="group" aria-label="Choose a synthetic sample">
+                <button type="button" class="chip" data-sample="0" aria-pressed="true">Discharge note</button>
+                <button type="button" class="chip" data-sample="1" aria-pressed="false">Prior-auth packet</button>
+                <button type="button" class="chip" data-sample="2" aria-pressed="false">Agentic JSON</button>
+              </div>
+              <button type="button" class="fault-toggle" id="fault-toggle" aria-pressed="false" aria-controls="airlock-panels airlock-status">
+                <span class="fault-switch" aria-hidden="true"></span>
+                <span>Simulate NER sidecar offline</span>
+              </button>
+            </div>
+          </div>
+
+          <p class="airlock-status" id="airlock-status" role="status" aria-live="polite"><span class="status-pill status-ok">Gateway: HEALTHY</span> <span class="status-text">Sidecar online · policy <code>hipaa-strict</code> · request forwarded as redacted payload</span></p>
+
+          <div class="airlock-panels" id="airlock-panels">
+            <article class="panel panel-in">
+              <header class="panel-head"><span class="panel-step">01</span><h3>Inbound prompt</h3><span class="panel-tag">inside your VPC</span></header>
+              <pre class="code" id="panel-inbound"><code><span class="k">system:</span> <span class="sys">You are a clinical summarizer. Return a 3-line discharge summary and follow-up plan.</span>
+<span class="k">user:</span> Discharge summary for <mark class="phi">Margaret Ellison</mark>, DOB <mark class="phi">03/14/1958</mark>, MRN <mark class="phi">MRN-448201</mark>. Seen <mark class="phi">11/02/2026</mark> at <mark class="phi">Lakeside Regional</mark>. Dx E11.9 type 2 diabetes, CPT 99214. Callback <mark class="phi">(404) 555-0142</mark>. Follow-up in 2 weeks with endocrinology.</code></pre>
+            </article>
+
+            <article class="panel panel-out">
+              <header class="panel-head"><span class="panel-step">02</span><h3>Redacted outbound payload</h3><span class="panel-tag">leaves toward provider</span></header>
+              <pre class="code" id="panel-outbound"><code><span class="k">system:</span> <span class="sys">You are a clinical summarizer. Return a 3-line discharge summary and follow-up plan.</span> <span class="cache">← cache-stable prefix, unchanged</span>
+<span class="k">user:</span> D/C summ for <span class="ph">§P1</span>, DOB <span class="ph">§P2</span>, MRN <span class="ph">§P3</span>. Seen <span class="ph">§P4</span> at <span class="ph">§P5</span>. Dx E11.9 T2DM, CPT 99214. Callback <span class="ph">§P6</span>. F/U 2 wks w/ endo.</code></pre>
+            </article>
+
+            <article class="panel panel-back">
+              <header class="panel-head"><span class="panel-step">03</span><h3>Restored streamed response</h3><span class="panel-tag">back to your app</span></header>
+              <pre class="code" id="panel-restored"><code>1. <span class="ph">§P1</span> (DOB <span class="ph">§P2</span>) discharged <span class="ph">§P4</span> from <span class="ph">§P5</span>; T2DM stable.
+2. Continue current regimen; endocrinology follow-up in 2 weeks.
+3. Callback number on file: <span class="ph">§P6</span>.
+<span class="arrow">──────── restore in stream (1-byte SSE) ────────</span>
+1. <span class="restored">Margaret Ellison</span> (DOB <span class="restored">03/14/1958</span>) discharged <span class="restored">11/02/2026</span> from <span class="restored">Lakeside Regional</span>; T2DM stable.
+2. Continue current regimen; endocrinology follow-up in 2 weeks.
+3. Callback number on file: <span class="restored">(404) 555-0142</span>.</code></pre>
+            </article>
+          </div>
+
+          <ul class="airlock-metrics" id="airlock-metrics">
+            <li><code>100%</code> 1-byte SSE round-trip accuracy</li>
+            <li><code>+37.8%</code> blended net token savings</li>
+            <li><code>100%</code> KV-cache prefix stability</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 2: Audit Receipts & Security Architecture -->
+    <section class="section" id="security" aria-labelledby="security-title">
+      <div class="wrap">
+        <p class="eyebrow">Audit Receipts &amp; Security Architecture</p>
+        <h2 id="security-title">Built for security review, not a 9-month procurement stall.</h2>
+
+        <div class="proof-grid">
+          <article class="card">
+            <h3>Tamper-evident zero-PHI NDJSON audit logs</h3>
+            <p>Hash-chained record of every redaction decision written to your own storage. Latency and token-savings proof come straight from your logs — zero phone-home telemetry.</p>
+          </article>
+          <article class="card">
+            <h3><code>FROM scratch</code> pure-Go core</h3>
+            <p>Static binary (<code>CGO_ENABLED=0</code>), 2 direct Go dependencies (<code>golang.org/x/text</code>, <code>gopkg.in/yaml.v3</code>). No OS packages or Python/JS runtime.</p>
+          </article>
+          <article class="card">
+            <h3>Isolated Tier 2 NER sidecar</h3>
+            <p><code>--network none</code>, <code>--read-only</code>, <code>FROM scratch</code>; ONNX Runtime <code>v1.32.0</code> (<code>gliner_small-v2.1</code> INT8) + pure-Go DeBERTa-v2 SentencePiece tokenizer. Audited Debian 12 runtime libs (<code>libc6</code>, <code>libstdc++6</code>, <code>libgcc-s1</code>), 0 CVEs.</p>
+          </article>
+          <article class="card">
+            <h3>Fail-closed <code>hipaa-strict</code></h3>
+            <p>If the sidecar is unavailable, corrupt, or weakened, the gateway returns HTTP <code>503</code>, emits a zero-PHI <code>FAILED_CLOSED</code> audit event, and zeroizes the ephemeral RAM vault.</p>
+          </article>
+          <article class="card card-wide">
+            <h3>Supply chain &amp; private distribution</h3>
+            <p>Private signed Docker registry under NDA/evaluation license, CycloneDX SBOM, keyed Cosign digest verification, 0 listed CVEs across <code>govulncheck</code>, <code>trivy fs/image/sbom</code>, <code>gosec</code>, and <code>gitleaks</code>.</p>
+          </article>
+        </div>
+
+        <figure class="receipt">
+          <figcaption class="receipt-head">
+            <span class="receipt-title">Sample zero-PHI NDJSON audit receipt</span>
+            <span class="receipt-sub">Illustrative · synthetic request IDs and digests · counts, enums and hashes only — no prompt, completion, detected values or placeholder mappings</span>
+          </figcaption>
+          <pre class="code receipt-code"><code>{"schema_version":"0.1","event_id":"0193f2a1-7c4e-7b21-9a3d-5e8c1f0b2d47","timestamp_utc":"2026-12-21T15:04:05.182Z","tenant_id":"staging-vpc-01","actor_id_hash":"sha256:3b7e…c91a","request_id":"req_7f3a91c2","upstream_provider":"openai","upstream_model":"configured-model","policy_id":"hipaa-strict","policy_version_hash":"sha256:9d21…04be","action_taken":"REDACTED_AND_FORWARDED","redaction_summary":{"total_entities_detected":6,"by_type":{"PERSON":1,"DOB":1,"MRN":1,"CLINICAL_DATE":1,"FACILITY":1,"PHONE":1},"by_tier":{"deterministic":2,"ner":4,"exact_literal":0},"irreversible_count":0,"reversible_count":6,"rehydrated_in_response_count":4},"compression_summary":{"enabled":true,"tokens_in_raw":71,"tokens_in_compressed":58,"reduction_pct":18.3},"payload_digests":{"sanitized_prompt_sha256":"sha256:a41c…77e0"},"latency_ms":{"redact":37.8,"compress":0.6,"upstream":812.4,"rehydrate":0.3,"total":851.1},"http_status":200,"prev_hash":"GENESIS","entry_hash":"sha256:5e0b…d3f2"}
+{"schema_version":"0.1","event_id":"0193f2a1-8d10-7e55-8c02-1b7a4e9f6c30","timestamp_utc":"2026-12-21T15:04:06.044Z","tenant_id":"staging-vpc-01","actor_id_hash":"sha256:3b7e…c91a","request_id":"req_7f3a91c3","upstream_provider":"openai","upstream_model":"configured-model","policy_id":"hipaa-strict","policy_version_hash":"sha256:9d21…04be","action_taken":"FAILED_CLOSED","redaction_summary":{"total_entities_detected":0,"by_type":{},"by_tier":{"deterministic":0,"ner":0,"exact_literal":0},"irreversible_count":0,"reversible_count":0,"rehydrated_in_response_count":0},"compression_summary":{"enabled":false,"tokens_in_raw":0,"tokens_in_compressed":0,"reduction_pct":0},"payload_digests":{"sanitized_prompt_sha256":"sha256:e3b0…b855"},"latency_ms":{"redact":2.1,"compress":0,"upstream":0,"rehydrate":0,"total":2.1},"http_status":503,"prev_hash":"sha256:5e0b…d3f2","entry_hash":"sha256:c8a4…19d7"}</code></pre>
+        </figure>
+      </div>
+    </section>
+
+    <!-- Section 3: Founding Design Partner Program -->
+    <section class="section section-alt" id="founding-alpha" aria-labelledby="program-title">
+      <div class="wrap">
+        <p class="eyebrow">Founding Design Partner Program — 30-Day Founding Alpha</p>
+        <h2 id="program-title">Founding Design Partner — $2,000/mo <span class="price-note">(standard $4,500/mo after)</span></h2>
+        <p class="subhead">30-day VPC evaluation included for 3 qualifying healthcare teams — staging deploy within 7 days, direct engineering access, and a Day 31 choice to lock $2,000/mo for 12 months or walk away.</p>
+
+        <div class="program-grid">
+          <div class="card">
+            <h3>What's Included</h3>
+            <ul class="checklist">
+              <li>30-day self-hosted VPC evaluation (up to 2 production services in 1 VPC deployment)</li>
+              <li>Private signed Docker registry access under NDA/eval license + CycloneDX SBOM + Cosign verification</li>
+              <li>Custom PHI/PII rule tuning for your clinical schema + direct engineering support</li>
+              <li>Tamper-evident zero-PHI NDJSON audit logs (zero phone-home telemetry)</li>
+            </ul>
+          </div>
+          <div class="card">
+            <h3>Partner Commitments</h3>
+            <ul class="checklist">
+              <li>Staging deploy within 7 days (<code>docker compose up</code> in your VPC on real staging or production traffic)</li>
+              <li>One 20-minute weekly feedback call during the 30-day evaluation</li>
+              <li>Permission to publish an anonymized case study once the gateway hits the agreed bar</li>
+            </ul>
+          </div>
+        </div>
+
+        <h3 class="tiers-title">Post-Alpha Production Tiers</h3>
+        <div class="tier-grid">
+          <div class="tier">
+            <h4>Growth / Production</h4>
+            <p class="tier-price">$4,500/mo</p>
+            <p>(up to 5 services, HIPAA/PII packs, SIEM/S3 audit export, priority support)</p>
+          </div>
+          <div class="tier">
+            <h4>Enterprise / Regulated Scale</h4>
+            <p class="tier-price">$6,500+/mo</p>
+            <p>(unlimited services, custom compliance policies, dedicated VPC support, source inspection under NDA)</p>
+          </div>
+          <div class="tier">
+            <h4>Agency / MSP Multi-Tenant</h4>
+            <p class="tier-price">$3,500/mo base + $750/client VPC</p>
+            <p>(reusable deployment pattern across client VPCs)</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 4: Application form -->
+    <section class="section" id="apply-alpha" aria-labelledby="apply-title">
+      <div class="wrap wrap-narrow">
+        <h2 id="apply-title">Apply for a 30-Day Founding Alpha</h2>
+        <p class="subhead">Capped at 3 healthcare teams. We review applications within 2 business days.</p>
+
+        <form class="apply-form" id="apply-form" action="/api/apply" method="post" novalidate>
+          <div class="field">
+            <label for="work_email">Work email <span class="req" aria-hidden="true">*</span></label>
+            <input type="email" id="work_email" name="work_email" autocomplete="email" inputmode="email" maxlength="254" required aria-describedby="err-work_email">
+            <p class="field-error" id="err-work_email"></p>
+          </div>
+
+          <div class="field-row">
+            <div class="field">
+              <label for="name">Name <span class="req" aria-hidden="true">*</span></label>
+              <input type="text" id="name" name="name" autocomplete="name" maxlength="120" required aria-describedby="err-name">
+              <p class="field-error" id="err-name"></p>
+            </div>
+            <div class="field">
+              <label for="company">Company <span class="req" aria-hidden="true">*</span></label>
+              <input type="text" id="company" name="company" autocomplete="organization" maxlength="160" required aria-describedby="err-company">
+              <p class="field-error" id="err-company"></p>
+            </div>
+          </div>
+
+          <div class="field-row">
+            <div class="field">
+              <label for="role">Role <span class="req" aria-hidden="true">*</span></label>
+              <select id="role" name="role" required aria-describedby="err-role">
+                <option value="">Select…</option>
+                <option>CTO / VP Eng</option>
+                <option>Head of Engineering</option>
+                <option>Engineering Lead</option>
+                <option>Founder / Managing Partner (agency)</option>
+                <option>Security / Compliance</option>
+                <option>Other</option>
+              </select>
+              <p class="field-error" id="err-role"></p>
+            </div>
+            <div class="field">
+              <label for="company_type">Company type <span class="req" aria-hidden="true">*</span></label>
+              <select id="company_type" name="company_type" required aria-describedby="err-company_type">
+                <option value="">Select…</option>
+                <option>Healthtech product team</option>
+                <option>Healthcare AI dev shop / agency</option>
+                <option>Other</option>
+              </select>
+              <p class="field-error" id="err-company_type"></p>
+            </div>
+          </div>
+
+          <div class="field-row">
+            <div class="field">
+              <label for="deploy_window">Can your team deploy to staging within 7 days? <span class="req" aria-hidden="true">*</span></label>
+              <select id="deploy_window" name="deploy_window" required aria-describedby="err-deploy_window">
+                <option value="">Select…</option>
+                <option>Yes — ready this week</option>
+                <option>Yes — within 7 days</option>
+                <option>Evaluating for next month</option>
+              </select>
+              <p class="field-error" id="err-deploy_window"></p>
+            </div>
+            <div class="field">
+              <label for="cloud_env">Cloud environment <span class="opt">(optional)</span></label>
+              <select id="cloud_env" name="cloud_env">
+                <option value="">Select…</option>
+                <option>AWS</option>
+                <option>GCP</option>
+                <option>Azure</option>
+                <option>On-prem / Other</option>
+              </select>
+            </div>
+          </div>
+
+          <fieldset class="field">
+            <legend>LLM providers <span class="opt">(optional)</span></legend>
+            <div class="checks">
+              <label class="check"><input type="checkbox" name="providers" value="OpenAI"> OpenAI</label>
+              <label class="check"><input type="checkbox" name="providers" value="Anthropic"> Anthropic</label>
+              <label class="check"><input type="checkbox" name="providers" value="Google"> Google</label>
+              <label class="check"><input type="checkbox" name="providers" value="Self-hosted"> Self-hosted</label>
+              <label class="check"><input type="checkbox" name="providers" value="Other"> Other</label>
+            </div>
+          </fieldset>
+
+          <div class="field">
+            <label for="first_workflow">Which workflow would you deploy first? <span class="opt">(optional)</span></label>
+            <textarea id="first_workflow" name="first_workflow" rows="4" maxlength="2000"></textarea>
+          </div>
+
+          <!-- Honeypot: hidden from people and assistive tech; bots that fill it are dropped server-side -->
+          <div class="hp" aria-hidden="true">
+            <label for="website_url">Leave this field empty</label>
+            <input type="text" id="website_url" name="website_url" tabindex="-1" autocomplete="off">
+          </div>
+
+          <div class="field turnstile-field">
+            <div id="turnstile-widget" class="cf-turnstile" data-sitekey="REPLACE_WITH_TURNSTILE_SITE_KEY"></div>
+            <p class="field-error" id="err-turnstile"></p>
+            <noscript><p class="form-note">This form needs JavaScript enabled to submit. You can also email <a href="mailto:security@redactphi.com">security@redactphi.com</a>.</p></noscript>
+          </div>
+
+          <p class="anti-phi">We only use this to reply about RedactPHI by DefaultSecured. Please do not enter patient data or PHI in this form.</p>
+
+          <button type="submit" class="btn btn-primary btn-submit" id="apply-submit">Apply for a 30-Day Founding Alpha</button>
+          <p class="form-status" id="form-status" role="status" aria-live="polite"></p>
+        </form>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <p>© 2026 DefaultSecured. RedactPHI is a product of DefaultSecured. · <a href="mailto:security@redactphi.com">security@redactphi.com</a> · <a href="https://defaultsecured.com">defaultsecured.com</a></p>
+      <p class="footer-note"><em>Designed to support HIPAA compliance programs.</em></p>
+    </div>
+  </footer>
+</body>
+</html>

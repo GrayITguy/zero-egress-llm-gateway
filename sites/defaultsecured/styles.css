@@ -1,0 +1,55 @@
+/* DefaultSecured — corporate umbrella page. System fonts only; no scripts; no external assets. */
+:root {
+  --bg: #0b1220;
+  --surface: #111c31;
+  --border: #24344f;
+  --border-strong: #34507a;
+  --text: #e6edf7;
+  --muted: #9fb0c8;
+  --accent: #3ddc97;
+  --cyan: #5cc8ff;
+  --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", "Courier New", monospace;
+}
+*, *::before, *::after { box-sizing: border-box; }
+body {
+  margin: 0; min-height: 100vh; display: flex; flex-direction: column;
+  background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 16px; line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+main { flex: 1; }
+a { color: var(--cyan); text-underline-offset: 2px; }
+a:hover { color: #8fd9ff; }
+:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+.wrap { width: min(960px, 100% - 2.5rem); margin-inline: auto; }
+
+.site-header { border-bottom: 1px solid var(--border); }
+.header-inner { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 1rem 0; flex-wrap: wrap; }
+.brand { display: flex; align-items: center; gap: 0.55rem; color: var(--text); text-decoration: none; }
+.brand-mark { color: var(--cyan); }
+.brand-name { font-weight: 700; font-size: 1.1rem; }
+.header-link { font-family: var(--mono); font-size: 0.85rem; color: var(--muted); text-decoration: none; }
+
+.hero { padding: 6rem 0 4rem; background: radial-gradient(ellipse at 20% 0%, #13233f 0%, var(--bg) 60%); }
+h1 { font-size: clamp(2.6rem, 7vw, 4.4rem); line-height: 1.05; letter-spacing: -0.025em; margin: 0 0 1.2rem; }
+.subhead { color: var(--muted); font-size: 1.2rem; max-width: 60ch; margin: 0; }
+
+.section { padding: 3rem 0; border-top: 1px solid var(--border); }
+.section-label { font-family: var(--mono); font-size: 0.8rem; letter-spacing: 0.12em; text-transform: uppercase; color: var(--accent); margin: 0 0 1.2rem; font-weight: 600; }
+
+.product-card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 1.8rem; }
+.product-phase { font-family: var(--mono); font-size: 0.8rem; color: var(--muted); margin: 0 0 0.3rem; }
+.product-title { font-size: 1.6rem; margin: 0 0 0.7rem; }
+.product-desc { color: var(--muted); margin: 0 0 1.2rem; max-width: 70ch; }
+.product-link { font-weight: 600; text-decoration: none; }
+.product-link:hover { text-decoration: underline; }
+
+.contact { font-family: var(--mono); margin: 0; }
+
+.site-footer { border-top: 1px solid var(--border); padding: 1.8rem 0; color: var(--muted); font-size: 0.9rem; background: #070c16; }
+.site-footer p { margin: 0; }
+
+@media (max-width: 640px) {
+  .hero { padding: 3.5rem 0 2.5rem; }
+  .product-card { padding: 1.2rem; }
+}
